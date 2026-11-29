@@ -33,7 +33,7 @@ result.
 | Reach & frequency, optimal frequency | `get_reach_frequency` | ROI across frequency levels + optimal frequency (**RF models only**; on a KPI-only model this `roi` is KPI units per spend, not revenue) |
 | Single-channel spend what-if ("add $X/week to search → ROI?") | `get_spend_scenario` | base vs. new outcome + the efficiency triplet |
 | Does the model fit / can I trust it | `get_model_fit` | expected vs. actual, baseline, residual over time |
-| All raw series for one channel (spend, impressions, reach/freq) | `get_channel_data` | one table per channel; use `get_training_data` for non-channel series |
+| All raw series for one channel (spend, impressions, reach/freq) | `get_channel_data` | one long table across all channels; use `get_training_data` for non-channel series |
 
 ## Reading each result
 
