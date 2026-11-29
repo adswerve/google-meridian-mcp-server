@@ -390,7 +390,7 @@ def register_tools(mcp: FastMCP) -> None:
             ),
         ] = None,
     ) -> dict[str, Any]:
-        """Everything about a channel in one table — spend, impressions, reach/frequency — across all channel types (paid media, RF, organic, non-media). Use to investigate one or more channels directly. For raw datasets by name (including non-channel series like KPI or controls), use get_training_data instead."""
+        """Everything about a channel in one table — spend, impressions, reach/frequency — across all channel types. Each row has a `channel_type` column (select rows by it after loading; a model returns only the types it holds), whose values are `paid_media` (impressions, spend), `rf` (reach, frequency, rf_spend), `organic_media` (impressions), `organic_rf` (reach, frequency), `non_media` (value); columns not listed for a type are null, and a listed one can be null on some rows (e.g. `spend` in a lag week), so COALESCE before summing. Use to investigate one or more channels directly. For raw datasets by name (including non-channel series like KPI or controls), use get_training_data instead."""
         return await _analysis_service(ctx).get_channel_data(
             model_id,
             filters,
