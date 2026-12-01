@@ -252,6 +252,10 @@ class OptimizationRun(BaseModel):
     server_version: str
     model_version: str | None = None
     funnel: str = "single"
+    # The objective preflight resolved (resolve_use_kpi): config.use_kpi may be
+    # None, which means the model's native objective. None on runs created before
+    # this was recorded.
+    use_kpi_resolved: bool | None = None
 
 
 class OptimizationRunState(BaseModel):
