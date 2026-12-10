@@ -929,12 +929,12 @@ def build_client(transport: str, url: str | None):
         if not url:
             raise SystemExit("--transport http requires --url")
         endpoint = normalize_mcp_url(url)
-        # A domain-restricted-sharing org policy on the test project refused
-        # the allUsers invoker binding, so the deployed service requires an
-        # identity token (`gcloud auth print-identity-token`) even though
-        # allow_unauthenticated=true in Terraform. MCP_AUTH_TOKEN carries it
-        # here rather than adding a CLI flag that would leak into shell
-        # history; unset (the local/inprocess-adjacent case) is unaffected.
+        # When a domain-restricted-sharing org policy refuses the allUsers
+        # invoker binding, the deployed service requires an identity token
+        # (`gcloud auth print-identity-token`) even if allow_unauthenticated=true
+        # in Terraform. MCP_AUTH_TOKEN carries it here rather than adding a CLI
+        # flag that would leak into shell history; unset (the
+        # local/inprocess-adjacent case) is unaffected.
         token = os.environ.get("MCP_AUTH_TOKEN")
         if token:
             from fastmcp.client.transports import StreamableHttpTransport

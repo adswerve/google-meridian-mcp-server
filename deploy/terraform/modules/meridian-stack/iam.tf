@@ -21,9 +21,9 @@ resource "terraform_data" "service_account" {
     interpreter = ["/bin/bash", "-c"]
     command     = <<-EOT
       set -euo pipefail
-      if ! gcloud iam service-accounts describe "${local.custom_sa_email}" --project ${var.project_id} >/dev/null 2>&1; then
-        gcloud iam service-accounts create ${var.service_account_id} \
-          --project ${var.project_id} \
+      if ! gcloud iam service-accounts describe "${local.custom_sa_email}" --project "${var.project_id}" >/dev/null 2>&1; then
+        gcloud iam service-accounts create "${var.service_account_id}" \
+          --project "${var.project_id}" \
           --display-name "Meridian MCP deployment identity"
         sleep 5
       fi

@@ -152,6 +152,7 @@ def test_worker_failure_writes_failed_state(tmp_path):
     state = reg.get_state("m-1")
     assert state.status == RunStatus.FAILED
     assert "optimize blew up" in state.error["message"]
+    assert "traceback" not in state.error
 
 
 class _RecordingRegistry:

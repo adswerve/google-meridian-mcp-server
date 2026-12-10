@@ -13,7 +13,7 @@ gcs_bucket = "your-client-meridian"
 # artifact_registry_repo = "meridian"
 # enable_gpu_job = true              # default false; to enable GPU: set true AND set optimization_tier to cloud_gpu (or cloud_auto) AND ensure L4 quota in the region
 
-# service_account_id = "meridian-mcp"   # blank = project compute engine default SA (nothing created; relies on its Editor grant). Set a name to create/adopt a dedicated SA and bind least-privilege roles.
+service_account_id = "meridian-mcp"   # recommended: creates/adopts a dedicated least-privilege SA. Set "" only to fall back to the compute engine default SA (project Editor).
 
 # optimization_tier          = "cloud_cpu"   # or cloud_gpu / cloud_auto when the GPU job is enabled
 # Max concurrent Cloud Run Job executions this server instance has launched and

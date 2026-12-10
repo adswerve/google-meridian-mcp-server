@@ -62,8 +62,13 @@ async def test_domain_error(tmp_path):
 
 async def test_nonzero_exit_worker_failed(tmp_path):
     with pytest.raises(MeridianMcpError) as e:
-        await mk(tmp_path, "import sys; sys.exit(3)").run("op", "m1", {})
+        await mk(
+            tmp_path,
+            "import sys; print('secret internal path', file=sys.stderr); sys.exit(3)",
+        ).run("op", "m1", {})
     assert e.value.error_code == "worker_failed"
+    assert "log_tail" not in e.value.details
+    assert "secret internal path" not in str(e.value)
 
 
 async def test_unparseable_response(tmp_path):
@@ -71,6 +76,7 @@ async def test_unparseable_response(tmp_path):
     with pytest.raises(MeridianMcpError) as e:
         await mk(tmp_path, bad).run("op", "m1", {})
     assert e.value.error_code == "worker_failed"
+    assert "log_tail" not in e.value.details
 
 
 async def test_timeout_kills_fast(tmp_path):
@@ -80,6 +86,7 @@ async def test_timeout_kills_fast(tmp_path):
             "op", "m1", {}
         )
     assert e.value.error_code == "worker_timeout" and time.time() - t0 < 30
+    assert "log_tail" not in e.value.details
 
 
 async def test_cancellation_kills_child(tmp_path):

@@ -258,6 +258,7 @@ def run_worker(
         # heartbeat. F8: full join (see the success-path comment above).
         stop.set()
         beat.join()
+        traceback.print_exc()  # worker log only; do not expose stack traces to callers
         registry.write_state(
             OptimizationRunState(
                 run_id=run_id,
@@ -267,7 +268,6 @@ def run_worker(
                 error={
                     "code": "optimization_failed",
                     "message": str(exc),
-                    "traceback": traceback.format_exc(),
                 },
             )
         )

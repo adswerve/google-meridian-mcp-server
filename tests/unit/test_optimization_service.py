@@ -713,8 +713,8 @@ def test_get_result_echoes_all_three_submitted_future_inputs(tmp_path):
 def test_get_result_echoes_explicit_nulls_when_future_inputs_not_submitted(tmp_path):
     """Decision (b): a field the caller did not submit is echoed as an
     explicit null, not omitted -- matching the existing `budget` field's
-    precedent in this same dict, and keeping the dashboard's frozen,
-    extra='forbid' parser unambiguous."""
+    precedent in this same dict, and keeping strict extra='forbid'
+    downstream parsers unambiguous."""
     svc, reg = _svc(tmp_path)
     _seed_completed_run(
         reg,

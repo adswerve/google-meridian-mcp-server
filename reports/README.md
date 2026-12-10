@@ -60,7 +60,7 @@ then diffs two labels leaf-by-leaf with numeric tolerances. Each report is one s
 
 - `durable-queue-live-verification.md` — **PASSED, 2026-09-11.** The durable-queue /
   restart / cancel acceptance gate (`QUEUE_SMOKE=1` in `scripts/validation/cloud_smoke.py`)
-  run against a real deployed Cloud Run stack in `as-dev-anze`/`us-central1`: Phases 0-3 plus
+  run against a real deployed Cloud Run stack in a development GCP project (`us-central1`): Phases 0-3 plus
   the two near-free checks, 13 optimizer executions, 37 minutes. Phase 2b is the headline —
   two runs genuinely executing and one genuinely queued when the serving container was
   replaced, all three recovered from GCS by the new revision with exactly three executions for

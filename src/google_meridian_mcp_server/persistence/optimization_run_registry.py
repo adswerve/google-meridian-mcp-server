@@ -5,6 +5,7 @@ from __future__ import annotations
 import abc
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -132,6 +133,23 @@ def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _validate_run_id(run_id: str) -> str:
+    """Reject traversal / multi-segment run_ids before touching filesystem or GCS."""
+    if not _SAFE_KEY_RE.fullmatch(run_id) or ".." in run_id:
+        raise RunNotFoundError(run_id)
+    return run_id
+
+
+def _validate_fingerprint(fingerprint: str) -> str:
+    """Reject traversal / multi-segment fingerprint keys."""
+    if not _SAFE_KEY_RE.fullmatch(fingerprint) or ".." in fingerprint:
+        raise ValueError("invalid fingerprint")
+    return fingerprint
+
+
 class LocalOptimizationRunRegistry(OptimizationRunRegistry):
     def __init__(self, root: str) -> None:
         self._root = Path(root)
@@ -139,7 +157,12 @@ class LocalOptimizationRunRegistry(OptimizationRunRegistry):
         self._index = self._root / "index" / "by_fingerprint"
 
     def _run_dir(self, run_id: str) -> Path:
-        return self._runs / run_id
+        safe_id = _validate_run_id(run_id)
+        runs_root = self._runs.resolve()
+        candidate = (self._runs / safe_id).resolve()
+        if candidate == runs_root or not candidate.is_relative_to(runs_root):
+            raise RunNotFoundError(run_id)
+        return self._runs / safe_id
 
     def create(self, run: OptimizationRun) -> None:
         d = self._run_dir(run.run_id)
@@ -230,12 +253,18 @@ class LocalOptimizationRunRegistry(OptimizationRunRegistry):
         d.rmdir()
 
     def find_by_fingerprint(self, fingerprint: str) -> str | None:
-        pointer = self._index / fingerprint
+        try:
+            safe_fp = _validate_fingerprint(fingerprint)
+        except ValueError:
+            return None
+        pointer = self._index / safe_fp
         return _read_text(pointer).strip() if pointer.is_file() else None
 
     def put_fingerprint(self, fingerprint: str, run_id: str) -> None:
+        safe_fp = _validate_fingerprint(fingerprint)
+        _validate_run_id(run_id)
         self._index.mkdir(parents=True, exist_ok=True)
-        _atomic_write(self._index / fingerprint, run_id)
+        _atomic_write(self._index / safe_fp, run_id)
 
     def claim_dispatch(self, dispatch: OptimizationRunDispatch) -> bool:
         """Create-if-absent claim of dispatch.json, atomically.
@@ -304,7 +333,8 @@ class GcsOptimizationRunRegistry(OptimizationRunRegistry):
         return self.client.bucket(self._bucket_name)
 
     def _run_prefix(self, run_id: str) -> str:
-        return f"{self._prefix}/runs/{run_id}"
+        safe_id = _validate_run_id(run_id)
+        return f"{self._prefix}/runs/{safe_id}"
 
     def _blob(self, path: str):
         return self._bucket().blob(path)
@@ -405,13 +435,19 @@ class GcsOptimizationRunRegistry(OptimizationRunRegistry):
                 blob.delete()
 
     def find_by_fingerprint(self, fingerprint: str) -> str | None:
-        blob = self._blob(f"{self._prefix}/index/by_fingerprint/{fingerprint}")
+        try:
+            safe_fp = _validate_fingerprint(fingerprint)
+        except ValueError:
+            return None
+        blob = self._blob(f"{self._prefix}/index/by_fingerprint/{safe_fp}")
         return blob.download_as_text().strip() if blob.exists() else None
 
     def put_fingerprint(self, fingerprint: str, run_id: str) -> None:
-        self._blob(
-            f"{self._prefix}/index/by_fingerprint/{fingerprint}"
-        ).upload_from_string(run_id)
+        safe_fp = _validate_fingerprint(fingerprint)
+        _validate_run_id(run_id)
+        self._blob(f"{self._prefix}/index/by_fingerprint/{safe_fp}").upload_from_string(
+            run_id
+        )
 
     def claim_dispatch(self, dispatch: OptimizationRunDispatch) -> bool:
         from google.api_core.exceptions import PreconditionFailed

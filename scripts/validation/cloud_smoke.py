@@ -49,12 +49,11 @@ task brief):
     with roles/run.developer and bucket read/write.
   - A `.binpb` model already uploaded to gs://$GCS_BUCKET/$GCS_MODELS_PREFIX/.
   - MCP_AUTH_TOKEN set to an identity token (`gcloud auth print-identity-token`)
-    -- this project's org policy refused the allUsers invoker binding, so the
-    deployed service requires one even with allow_unauthenticated=true. The
-    token itself lives only an hour, far short of this gate; build_client
-    re-mints it via MCP_AUTH_TOKEN_REFRESH_CMD (default `gcloud auth
-    print-identity-token`) before it expires, so that command must keep
-    working for the whole run.
+    -- when an org policy refuses the allUsers invoker binding, the deployed
+    service requires one even with allow_unauthenticated=true. The token itself
+    lives only an hour, far short of this gate; build_client re-mints it via
+    MCP_AUTH_TOKEN_REFRESH_CMD (default `gcloud auth print-identity-token`)
+    before it expires, so that command must keep working for the whole run.
   - No pre-existing QUEUED or RUNNING runs in the target bucket --
     reconcile_orphans() scans the whole bucket prefix, so leftovers from a
     prior (or still-broken) deployment would be re-enqueued and launched too.
@@ -315,19 +314,19 @@ def _check_adc() -> None:
 
 def _check_mcp_auth_token() -> None:
     """Phases 0 and 2b go through build_client("http", ...), which sends an
-    Authorization header only when MCP_AUTH_TOKEN is set. A domain-restricted
-    -sharing org policy on this project refused the allUsers invoker binding
-    (see capture_baseline.py's build_client), so the deployed service
-    requires an identity token even though Terraform sets
-    allow_unauthenticated=true. Failing here, before any submit, is cheap;
-    failing inside Phase 0 after the queue is already filled is not."""
+    Authorization header only when MCP_AUTH_TOKEN is set. When a domain-restricted
+    -sharing org policy refuses the allUsers invoker binding (see
+    capture_baseline.py's build_client), the deployed service requires an
+    identity token even if Terraform sets allow_unauthenticated=true. Failing
+    here, before any submit, is cheap; failing inside Phase 0 after the queue is
+    already filled is not."""
     if not os.environ.get("MCP_AUTH_TOKEN"):
         sys.exit(
             "PREREQUISITE MISSING: MCP_AUTH_TOKEN is not set. The deployed "
-            "service requires an identity token (an org policy on this "
-            "project refused the allUsers invoker binding, so "
-            "allow_unauthenticated=true alone is not enough). Set "
-            "MCP_AUTH_TOKEN=$(gcloud auth print-identity-token) and re-run."
+            "service requires an identity token when an org policy refuses the "
+            "allUsers invoker binding (allow_unauthenticated=true alone is not "
+            "enough). Set MCP_AUTH_TOKEN=$(gcloud auth print-identity-token) "
+            "and re-run."
         )
 
 

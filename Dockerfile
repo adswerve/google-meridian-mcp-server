@@ -1,7 +1,7 @@
 FROM python:3.13-slim
 
 # Debian's security fixes reach the archive before the python:3.13-slim tag is rebuilt, so the
-# image upgrades its installed packages at build time (SOC 2: libzstd1 CVE-2026-124851 shipped in
+# image upgrades its installed packages at build time (e.g., libzstd1 CVE-2026-124851 shipped in
 # the base). No new packages are installed, and the package lists are removed afterwards.
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
@@ -21,7 +21,11 @@ COPY LICENSE NOTICE ./
 COPY src ./src
 
 RUN python -m pip install --upgrade pip \
-    && python -m pip install .
+    && python -m pip install . \
+    && useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 EXPOSE 8080
 

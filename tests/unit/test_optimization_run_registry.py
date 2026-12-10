@@ -274,3 +274,74 @@ def test_config_summary_marks_full_funnel_future_runs():
     ff = single.model_copy(update={"funnel": "full_funnel"})
     assert "full funnel" not in build_config_summary(single)
     assert build_config_summary(ff) == build_config_summary(single) + " . full funnel"
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "../victim",
+        "../../victim",
+        "/etc/passwd",
+        "a/b",
+        "a\\b",
+        "..",
+        ".",
+        ".hidden",
+        "run..escape",
+    ],
+)
+def test_local_registry_rejects_path_traversal_run_ids(tmp_path, bad_id):
+    reg_root = tmp_path / "registry"
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    victim_file = victim / "important.txt"
+    victim_file.write_text("keep me")
+
+    reg = LocalOptimizationRunRegistry(str(reg_root))
+    with pytest.raises(RunNotFoundError):
+        reg.delete(bad_id)
+    with pytest.raises(RunNotFoundError):
+        reg.get_record(bad_id)
+    with pytest.raises(RunNotFoundError):
+        reg.get_state(bad_id)
+    with pytest.raises(RunNotFoundError):
+        reg.get_result(bad_id)
+
+    assert victim.is_dir()
+    assert victim_file.read_text() == "keep me"
+
+
+def test_gcs_registry_rejects_path_traversal_run_ids():
+    from google_meridian_mcp_server.persistence.optimization_run_registry import (
+        GcsOptimizationRunRegistry,
+    )
+
+    class _BoomClient:
+        def bucket(self, name):
+            raise AssertionError("GCS must not be touched for invalid run_id")
+
+    reg = GcsOptimizationRunRegistry(
+        "bucket", "optimizations", client_factory=lambda: _BoomClient()
+    )
+    for bad_id in ("../models", "a/b", "..", ".hidden"):
+        with pytest.raises(RunNotFoundError):
+            reg.get_record(bad_id)
+        with pytest.raises(RunNotFoundError):
+            reg.delete(bad_id)
+
+
+def test_local_registry_rejects_traversal_fingerprints(tmp_path):
+    reg = LocalOptimizationRunRegistry(str(tmp_path))
+    assert reg.find_by_fingerprint("../outside") is None
+    with pytest.raises(ValueError, match="invalid fingerprint"):
+        reg.put_fingerprint("../outside", "m-1")
+
+
+def test_build_cache_path_rejects_traversal(tmp_path):
+    from google_meridian_mcp_server.persistence.base import build_cache_path
+
+    for bad in ("../escape.binpb", "/etc/passwd", "a/../../escape.binpb", "."):
+        with pytest.raises(ValueError):
+            build_cache_path(tmp_path, bad)
+    good = build_cache_path(tmp_path, "exp/model.binpb")
+    assert good == tmp_path / "exp" / "model.binpb"
