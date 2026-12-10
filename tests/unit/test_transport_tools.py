@@ -389,8 +389,8 @@ async def test_tool_surface_catches_non_meridian_exceptions(
         result = (await mcp.tools["get_model_overview"]("m1", ctx)).structured_content
 
     assert result["error_code"] == "internal_error"
-    assert "ValueError" in result["message"]
-    assert "boom: disk exploded" in result["message"]
+    assert result["message"] == "ValueError"
+    assert "boom: disk exploded" not in result["message"]
     assert result["details"] == {}
     # R2: an unexpected exception must be logged server-side, not just
     # converted to an envelope, so operators get some signal.

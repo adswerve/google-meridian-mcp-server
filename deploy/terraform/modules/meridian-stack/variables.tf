@@ -1,12 +1,22 @@
 variable "project_id" {
   type        = string
   description = "Existing GCP project ID to provision into (created out-of-band)."
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.project_id))
+    error_message = "project_id must be a valid GCP project ID (6-30 lowercase letters, digits, or hyphens)."
+  }
 }
 
 variable "region" {
   type        = string
   description = "Region for all regional resources."
   default     = "us-central1"
+
+  validation {
+    condition     = can(regex("^[a-z]+-[a-z0-9]+-[a-z0-9]+$", var.region))
+    error_message = "region must be a valid GCP region identifier (e.g. us-central1)."
+  }
 }
 
 # --- Deployment identity ---
@@ -14,6 +24,11 @@ variable "service_account_id" {
   type        = string
   description = "Account id (short name, NOT email) of the single service account the Cloud Run service and jobs run as. Empty (default) makes both run as the project's compute engine default SA and creates/binds nothing. Set a name to create/adopt <id>@<project>.iam.gserviceaccount.com in this project and bind least-privilege roles."
   default     = ""
+
+  validation {
+    condition     = var.service_account_id == "" || can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.service_account_id))
+    error_message = "service_account_id must be empty or a valid 6-30 character lowercase GCP service account ID."
+  }
 }
 
 # --- GCS ---
@@ -51,6 +66,11 @@ variable "artifact_registry_repo" {
   type        = string
   description = "Artifact Registry docker repository id."
   default     = "meridian"
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.artifact_registry_repo))
+    error_message = "artifact_registry_repo must contain only lowercase letters, digits, and hyphens."
+  }
 }
 
 # --- Build context ---

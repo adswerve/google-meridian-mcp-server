@@ -9,7 +9,7 @@ validation fixtures.
 
 ## Setup
 
-- **Machine:** Apple M4 Max, 14 CPU cores, 36 GiB RAM (38,654,705,664 bytes), macOS 26.7.
+- **Machine:** 14-core ARM64 workstation, 36 GiB RAM.
 - **Stack:** google-meridian 2.1.0, JAX 0.11.1 on the CPU backend.
 - **Data:** Google's `geo_full_funnel_data.csv` at Meridian commit `675da46`: 20 geos x 156
   weeks (3,120 rows). Paid channels `PerformanceNative`, `PerformanceDisplay`,

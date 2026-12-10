@@ -151,9 +151,12 @@ class SyncSubprocessExecutor(BaseSubprocessExecutor):
                 with contextlib.suppress(Exception):
                     await proc.wait()
                 keep = True
-                raise WorkerTimeoutError(
-                    f"exceeded {self._run_timeout}s", {"log_tail": self._tail(logp)}
-                ) from None
+                log.warning(
+                    "analysis worker timed out after %ss; log tail:\n%s",
+                    self._run_timeout,
+                    self._tail(logp),
+                )
+                raise WorkerTimeoutError(f"exceeded {self._run_timeout}s") from None
             except asyncio.CancelledError:
                 self.kill_group(proc.pid)
                 with contextlib.suppress(Exception):
@@ -188,24 +191,33 @@ class SyncSubprocessExecutor(BaseSubprocessExecutor):
     def _decode(self, rc, resp, logp):
         # returns (result, keep_workdir). keep=True only on infra failure.
         if not resp.exists():
-            raise WorkerFailedError(
-                f"no response (exit {rc})", {"log_tail": self._tail(logp)}
+            log.warning(
+                "analysis worker produced no response (exit %s); log tail:\n%s",
+                rc,
+                self._tail(logp),
             )
+            raise WorkerFailedError(f"no response (exit {rc})")
         try:
             payload = json.loads(resp.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
-            raise WorkerFailedError(
-                f"bad response (exit {rc})", {"log_tail": self._tail(logp)}
-            ) from None
+            log.warning(
+                "analysis worker produced bad response (exit %s); log tail:\n%s",
+                rc,
+                self._tail(logp),
+            )
+            raise WorkerFailedError(f"bad response (exit {rc})") from None
         if payload.get("ok"):
             return payload["result"], False
         if "error" in payload:
             raise MeridianMcpError.from_payload(
                 payload["error"]
             )  # domain error: keep=False (workdir removed)
-        raise WorkerFailedError(
-            f"malformed response (exit {rc})", {"log_tail": self._tail(logp)}
+        log.warning(
+            "analysis worker produced malformed response (exit %s); log tail:\n%s",
+            rc,
+            self._tail(logp),
         )
+        raise WorkerFailedError(f"malformed response (exit {rc})")
 
     def _on_spawn_after_cancel(self, spawn_task, workdir, log_file) -> None:
         """Sync done-callback for a shielded spawn whose caller was cancelled.

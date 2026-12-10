@@ -193,8 +193,8 @@ Markdown report. Kept after the upgrade: it is the cheapest way to prove a bump 
   (pre-registered in `acknowledged.py` with a reason), PASS. Non-zero on FAIL or REVIEW.
 
 > **DESTRUCTIVE HAZARD.** The `v1.7-engine` label **cannot be regenerated** — Meridian 1.7 is
-> uninstalled. A durable archive of all five labels and both fixture sets lives outside the
-> repo at `~/meridian-2.0-baseline-archive/`. Never `--force` or recapture that label.
+> uninstalled. Keep a durable archive of all five labels and both fixture sets outside the
+> repo. Never `--force` or recapture that label.
 
 ## What the upgrade proved, and what it did not
 

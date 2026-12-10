@@ -5,23 +5,24 @@ completion against a real Cloud Run deployment.
 
 | | |
 |---|---|
-| Project / region | `as-dev-anze` / `us-central1` |
-| Service | `meridian-mcp-server` (`https://meridian-mcp-server-px6atnevbq-uc.a.run.app`) |
+| Project / region | `<project>` / `us-central1` |
+| Service | `meridian-mcp-server` (`https://<service>.run.app`) |
 | Job | `meridian-opt-cpu` |
 | Model | `national-revenue` (`.binpb`) |
-| Bucket | `gs://as-dev-anze-meridian-opt`, prefix `optimizations/` |
+| Bucket | `gs://<bucket>`, prefix `optimizations/` |
 | Tier / cap | `OPTIMIZATION_TIER=cloud_cpu`, `OPTIMIZATION_MAX_PARALLEL=2` |
 | Started / finished | `2026-09-11T20:18:24.814895+00:00` → `2026-09-11T20:56:07.015641+00:00` (37m42s) |
 | Gate commit | `f8fa8c7` |
 | `max_instance_count` | pinned **1** for the run; original value **2**, restored afterwards |
 
-Every line quoted below is console output from that run. Nothing is
+Every line quoted below is console output from that run (with project,
+bucket, service URL, and execution identifiers redacted). Nothing is
 reconstructed or paraphrased.
 
 ## Prerequisites
 
 ```
-prereq OK: national-revenue has a .binpb model at gs://as-dev-anze-meridian-opt/models/national-revenue/
+prereq OK: national-revenue has a .binpb model at gs://<bucket>/models/national-revenue/
 prereq OK: no pre-existing QUEUED or RUNNING runs in this bucket
 prereq OK: meridian-mcp-server max_instance_count=1 (pinned)
 ```
@@ -36,7 +37,7 @@ two, and nothing queues at all — the gate would pass while measuring nothing.
 phase0: submitted ['national-revenue-20260911T202059-d25711', 'national-revenue-20260911T202059-e1b2a9', 'national-revenue-20260911T202156-1cc6c0'] (first two concurrently)
 phase0: running=2 queued=1
 phase0: non-ASCII label round-tripped byte-identical: '予算最適化 🎯'
-revision confirmed swapped: '.../revisions/meridian-mcp-server-00009-x5z' -> '.../revisions/meridian-mcp-server-00010-9jf'
+revision confirmed swapped: '.../revisions/meridian-mcp-server-00009-<rev>' -> '.../revisions/meridian-mcp-server-00010-<rev>'
 phase0: post-swap national-revenue-20260911T202156-1cc6c0 status=completed
 ```
 
@@ -83,9 +84,9 @@ of what the phase exists to prove.
 
 ```
 phase2b: slots held by [...204500-8f1d83, ...204500-d2b6ec]; ...204608-d5d58f is waiting
-revision confirmed swapped: '...-00010-9jf' -> '...-00011-xbs'
+revision confirmed swapped: '...-00010-<rev>' -> '...-00011-<rev>'
 phase2b: post-swap national-revenue-20260911T204608-d5d58f status=completed
-phase2b: real revision swap survived; new executions={...meridian-opt-cpu-mvgl8, ...meridian-opt-cpu-hjw88, ...meridian-opt-cpu-5x2bw}
+phase2b: real revision swap survived; new executions={...meridian-opt-cpu-<exec1>, ...meridian-opt-cpu-<exec2>, ...meridian-opt-cpu-<exec3>}
 ```
 
 This is the strongest form of the claim, and the one the original requirement
@@ -101,7 +102,7 @@ else in the deployment depends on process memory.
 
 ```
 phase3: state=running
-phase3: projects/.../jobs/meridian-opt-cpu/executions/meridian-opt-cpu-stzt2 confirmed terminal after cancel-by-name
+phase3: projects/.../jobs/meridian-opt-cpu/executions/meridian-opt-cpu-<exec4> confirmed terminal after cancel-by-name
 ```
 
 The run was allowed to reach a real, running Cloud Run execution before being
@@ -116,7 +117,7 @@ near-free: every blob for reused run national-revenue-20260911T202901-255f2c (in
 near-free: national-revenue-20260911T205602-2a3346 correctly classified as cloud_job_not_found:
   {'code': 'cloud_job_not_found', 'message': "failed to launch worker: 404 Resource
    'queue-smoke-deliberately-nonexistent-job' of kind 'JOB' in region 'us-central1'
-   in project 'as-dev-anze' does not exist."}
+   in project '<project>' does not exist."}
 ```
 
 The first reuses a run Phase 1 already paid for rather than submitting a
@@ -180,9 +181,9 @@ fingerprint it. Also pre-existing and unrelated to the queue, but it is a real
 capacity limit of the deployed configuration.
 
 **The `allUsers` invoker binding was refused** by a domain-restricted-sharing
-org policy, so the service requires an identity token despite
-`allow_unauthenticated = true` in Terraform. Unauthenticated requests return
-`403`; the gate authenticates and re-mints the token every 45 minutes.
+org policy on the test project, so the service required an identity token despite
+`allow_unauthenticated = true` in Terraform. Unauthenticated requests returned
+`403`; the gate authenticated and re-minted the token every 45 minutes.
 
 **The runs are short.** `national-revenue` optimizes in ~63s against Cloud Run
 boot times of 2–4 minutes that vary by more than a minute between executions.

@@ -38,7 +38,21 @@ def build_cache_path(
     cache_root: Path, relative_path: str | Path | PurePosixPath
 ) -> Path:
     """Map a backend-relative model path into the local materialization cache."""
-    return cache_root.joinpath(*PurePosixPath(relative_path).parts)
+    rel = PurePosixPath(relative_path)
+    if (
+        not rel.parts
+        or rel.is_absolute()
+        or any(part in ("", ".", "..") for part in rel.parts)
+    ):
+        raise ValueError(f"Unsafe relative cache path: {relative_path!r}")
+    root_resolved = cache_root.resolve()
+    target = cache_root.joinpath(*rel.parts)
+    target_resolved = target.resolve()
+    if target_resolved == root_resolved or not target_resolved.is_relative_to(
+        root_resolved
+    ):
+        raise ValueError(f"Cache path escapes cache root: {relative_path!r}")
+    return target
 
 
 @dataclass(frozen=True)

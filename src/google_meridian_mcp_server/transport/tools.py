@@ -95,9 +95,11 @@ def _guarded(fn: Callable[..., Any] | None = None, *, wrap_result: bool = False)
             except Exception as exc:  # noqa: BLE001 - tool-surface catch-all
                 # R2: MeridianMcpError above is a normal domain outcome and
                 # stays unlogged; anything landing here is unexpected, so log
-                # it server-side before converting it to internal_error.
+                # it server-side before converting it to internal_error. Only
+                # the exception class name is returned to callers so internal
+                # paths, buckets, or SDK details are never leaked.
                 log.exception("unhandled error in tool handler")
-                payload = _error_response(InternalError(f"{type(exc).__name__}: {exc}"))
+                payload = _error_response(InternalError(type(exc).__name__))
             if wrap_result:
                 payload = {"result": payload}
             return ToolResult(

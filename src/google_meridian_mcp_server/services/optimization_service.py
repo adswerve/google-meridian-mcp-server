@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.metadata
+import re
 import secrets
 from datetime import datetime, timezone
 from typing import Any
@@ -63,7 +64,9 @@ class InvalidOptimizationConfigError(MeridianMcpError):
 
 
 def _slug(model_id: str) -> str:
-    return model_id.replace("/", "-")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", model_id).strip(".-")
+    slug = re.sub(r"\.{2,}", "-", slug)
+    return slug or "model"
 
 
 def _default_label(model_id: str, config: BaseOptimizationConfig) -> str:
@@ -352,7 +355,7 @@ class OptimizationService:
 
         A field the caller did not submit is echoed as an explicit null
         (matching this same dict's existing `budget` field), never omitted --
-        the dashboard's frozen, extra="forbid" parser stays unambiguous either
+        strict downstream parsers (e.g. extra="forbid") stay unambiguous either
         way, and this keeps one convention for "not submitted" in one dict.
         """
         return {
