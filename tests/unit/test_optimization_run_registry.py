@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -345,3 +346,41 @@ def test_build_cache_path_rejects_traversal(tmp_path):
             build_cache_path(tmp_path, bad)
     good = build_cache_path(tmp_path, "exp/model.binpb")
     assert good == tmp_path / "exp" / "model.binpb"
+
+
+@pytest.mark.parametrize(
+    ("use_kpi_resolved", "objective"), [(True, "KPI"), (False, "ROAS")]
+)
+def test_config_summary_labels_the_objective_preflight_resolved(
+    use_kpi_resolved, objective
+):
+    """use_kpi omitted is the model's native objective -- KPI on a model with no
+    revenue per KPI -- so the label follows what preflight resolved, not the
+    unset request field."""
+    run = _make_run().model_copy(update={"use_kpi_resolved": use_kpi_resolved})
+    assert run.config.use_kpi is None
+    assert f" . {objective} . " in build_config_summary(run)
+
+
+@pytest.mark.parametrize(("use_kpi", "objective"), [(True, "KPI"), (False, "ROAS")])
+def test_config_summary_of_an_explicit_objective_is_unchanged(use_kpi, objective):
+    run = _make_run({"scenario": {"type": "fixed_budget"}, "use_kpi": use_kpi})
+    run = run.model_copy(update={"use_kpi_resolved": use_kpi})
+    assert f" . {objective} . " in build_config_summary(run)
+
+
+def test_a_record_written_before_the_resolved_objective_still_reads(tmp_path):
+    """Records already on disk carry no use_kpi_resolved: they load, and their
+    summary keeps the label it had before."""
+    reg = LocalOptimizationRunRegistry(str(tmp_path))
+    reg.create(_run(run_id="m-1"))
+    record_path = next(tmp_path.rglob("record.json"))
+    legacy = json.loads(record_path.read_text(encoding="utf-8"))
+    del legacy["use_kpi_resolved"]
+    record_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    got = reg.get_record("m-1")
+    assert got.use_kpi_resolved is None
+    assert reg.list()[0].config_summary == (
+        "fixed_budget . start..end . all geos . ROAS . +/-30%"
+    )

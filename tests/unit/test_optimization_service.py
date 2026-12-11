@@ -150,6 +150,40 @@ async def test_run_optimization_creates_queued_run(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("use_kpi", "objective"), [(True, "KPI"), (False, "ROAS")])
+async def test_run_records_the_objective_preflight_resolved(
+    tmp_path, use_kpi, objective
+):
+    """use_kpi omitted resolves to the model's native objective in preflight; the
+    run keeps that resolution, and list_runs labels the run by it."""
+    runner = FakeRunner(_preflight_ok(has_revenue_per_kpi=not use_kpi, use_kpi=use_kpi))
+    svc, reg = _svc(tmp_path, runner=runner)
+    out = await svc.run_optimization(
+        "m", {"scenario": {"type": "target_roas", "target_value": 2.0}}
+    )
+
+    record = reg.get_record(out["run_id"])
+    assert record.config.use_kpi is None
+    assert record.use_kpi_resolved is use_kpi
+    [run] = svc.list_runs()["runs"]
+    assert f" . {objective} . " in run["config_summary"]
+
+
+@pytest.mark.asyncio
+async def test_future_run_records_the_objective_preflight_resolved(tmp_path):
+    runner = FakeRunner(_preflight_ok(has_revenue_per_kpi=False, use_kpi=True))
+    svc, reg = _svc(tmp_path, runner=runner)
+    out = await svc.run_future_optimization(
+        "m",
+        {
+            "scenario": {"type": "fixed_budget"},
+            "future": {"start_date": "2099-01-01", "horizon": 4},
+        },
+    )
+    assert reg.get_record(out["run_id"]).use_kpi_resolved is True
+
+
+@pytest.mark.asyncio
 async def test_identical_config_reuses_completed_run(tmp_path):
     svc, reg = _svc(tmp_path)
     first = await svc.run_optimization("m", {"scenario": {"type": "fixed_budget"}})

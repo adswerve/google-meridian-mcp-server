@@ -53,7 +53,10 @@ def build_config_summary(run: OptimizationRun) -> str:
     scenario = cfg.scenario.type
     dates = f"{cfg.start_date or 'start'}..{cfg.end_date or 'end'}"
     geos = "all geos" if not cfg.selected_geos else f"{len(cfg.selected_geos)} geos"
-    objective = "KPI" if cfg.use_kpi else "ROAS"
+    # cfg.use_kpi=None is the model's native objective, KPI on a model without
+    # revenue per KPI, so label from what preflight resolved when it was recorded.
+    use_kpi = run.use_kpi_resolved if run.use_kpi_resolved is not None else cfg.use_kpi
+    objective = "KPI" if use_kpi else "ROAS"
     constraint = (
         f"+/-{int(cfg.constraint.pct * 100)}%"
         if cfg.constraint.mode == "global"

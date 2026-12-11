@@ -184,6 +184,7 @@ class OptimizationService:
             model_version=model_version,
             funnel=funnel,
             size_features=preflight["size_features"],
+            use_kpi_resolved=preflight.get("use_kpi"),
             label=label,
             note=note,
             compute_tier=compute_tier,
@@ -228,6 +229,7 @@ class OptimizationService:
             model_version=model_version,
             funnel=funnel,
             size_features=preflight["size_features"],
+            use_kpi_resolved=preflight.get("use_kpi"),
             label=label,
             note=note,
             compute_tier=compute_tier,
@@ -247,6 +249,7 @@ class OptimizationService:
         force_rerun: bool,
         model_version: str | None = None,
         funnel: str = "single",
+        use_kpi_resolved: bool | None = None,
     ) -> dict[str, Any]:
         if not force_rerun:
             existing_id = self._registry.find_by_fingerprint(fingerprint)
@@ -286,6 +289,7 @@ class OptimizationService:
             server_version=_SERVER_VERSION,
             model_version=model_version,
             funnel=funnel,
+            use_kpi_resolved=use_kpi_resolved,
         )
         self._registry.create(record)
         self._registry.put_fingerprint(fingerprint, run_id)
