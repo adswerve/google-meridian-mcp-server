@@ -213,7 +213,9 @@ def _build_synthetic_mmm(
 
     def _expand_selected_time_dims(
         start_date: str | None = None, end_date: str | None = None
-    ) -> list[str]:
+    ) -> list[str] | None:
+        if start_date is None and end_date is None:
+            return None
         start_idx = 0
         end_idx = len(TIMES) - 1
         if start_date is not None:
@@ -230,6 +232,8 @@ def _build_synthetic_mmm(
             end_idx = TIMES.index(end_date)
         if start_idx > end_idx:
             raise ValueError("start_date must be <= end_date")
+        if start_idx == 0 and end_idx == len(TIMES) - 1:
+            return None
         return TIMES[start_idx : end_idx + 1]
 
     input_data = SimpleNamespace(
@@ -842,6 +846,50 @@ def test_national_model_suppresses_warning_invalid_geo_or_date_raises_and_1d_spe
         nat_engine.roi_df(AnalysisFilters(start_date=date(2024, 1, 2)))
     with pytest.raises(ValueError, match="end_date"):
         nat_engine.roi_df(AnalysisFilters(end_date=date(2024, 2, 9)))
+
+    # 2b. Full-range date filters where expand_selected_time_dims returns None succeed.
+    earliest = date.fromisoformat(TIMES[0])
+    latest = date.fromisoformat(TIMES[-1])
+    unfiltered_roi = nat_engine.roi_df(AnalysisFilters())
+    unfiltered_fit = nat_engine.model_fit(AnalysisFilters())
+    for full_range_filter in (
+        AnalysisFilters(start_date=earliest, end_date=latest),
+        AnalysisFilters(start_date=earliest),
+        AnalysisFilters(end_date=latest),
+    ):
+        assert (
+            nat_mmm.expand_selected_time_dims(
+                full_range_filter.start_date.isoformat()
+                if full_range_filter.start_date
+                else None,
+                full_range_filter.end_date.isoformat()
+                if full_range_filter.end_date
+                else None,
+            )
+            is None
+        )
+        got_roi = nat_engine.roi_df(full_range_filter)
+        np.testing.assert_allclose(
+            got_roi["roi"].to_numpy(), unfiltered_roi["roi"].to_numpy()
+        )
+        got_fit = nat_engine.model_fit(full_range_filter)
+        assert got_fit["time"].tolist() == TIMES
+        np.testing.assert_allclose(
+            got_fit["expected"].to_numpy(), unfiltered_fit["expected"].to_numpy()
+        )
+
+    # 2c. An explicit empty list from expand_selected_time_dims still raises ValueError.
+    empty_mmm = _build_synthetic_mmm(
+        geos=["national_geo"],
+        populations=[1000],
+        revenue_per_kpi=rpk,
+        kpi_type="revenue",
+        is_national=True,
+    )
+    empty_mmm.expand_selected_time_dims = lambda _start, _end: []
+    empty_engine = _make_engine(empty_mmm, nat_analyzer)
+    with pytest.raises(ValueError, match="matched no model time periods"):
+        empty_engine.roi_df(AnalysisFilters(start_date=earliest, end_date=latest))
 
     # 3. 1D spend (ndim == 1) delegates to analyzers.primary.summary_metrics.
     fallback_ds = xr.Dataset(

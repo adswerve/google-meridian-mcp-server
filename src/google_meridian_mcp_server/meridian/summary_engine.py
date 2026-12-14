@@ -169,21 +169,24 @@ class PosteriorSummaryEngine:
                 filters.start_date.isoformat() if filters.start_date else None,
                 filters.end_date.isoformat() if filters.end_date else None,
             )
-            if not selected_times:
-                raise ValueError("Selected time range matched no model time periods.")
-            resolved: list[int] = []
-            for raw_t in selected_times:
-                t_str = str(raw_t)
-                idx = time_to_idx.get(t_str)
-                if idx is None:
-                    idx = prefix_to_idx.get(t_str[:10])
-                if idx is None:
+            if selected_times is not None:
+                if not selected_times:
                     raise ValueError(
-                        f"Selected time '{t_str}' is not present in model time coordinates."
+                        "Selected time range matched no model time periods."
                     )
-                resolved.append(idx)
-            time_idx = resolved
-            time_labels = [raw_times[i] for i in resolved]
+                resolved: list[int] = []
+                for raw_t in selected_times:
+                    t_str = str(raw_t)
+                    idx = time_to_idx.get(t_str)
+                    if idx is None:
+                        idx = prefix_to_idx.get(t_str[:10])
+                    if idx is None:
+                        raise ValueError(
+                            f"Selected time '{t_str}' is not present in model time coordinates."
+                        )
+                    resolved.append(idx)
+                time_idx = resolved
+                time_labels = [raw_times[i] for i in resolved]
 
         return geo_idx, time_idx, selected_geos, selected_times, time_labels
 
