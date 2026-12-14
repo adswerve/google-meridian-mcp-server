@@ -25,6 +25,10 @@ from google_meridian_mcp_server.domain.errors import (
     InvalidOutputTypeError,
 )
 from google_meridian_mcp_server.domain.filters import AnalysisFilters, normalize_filters
+from google_meridian_mcp_server.domain.result_builder import (
+    SpendScenarioFormatter,
+    TableResultBuilder,
+)
 from google_meridian_mcp_server.persistence.cache import ResultCache
 from google_meridian_mcp_server.services.analysis_service import AnalysisService
 
@@ -152,14 +156,14 @@ class TestRoundMeasure:
         ],
     )
     def test_rounds_floats_to_six_significant_figures(self, value, expected):
-        result = AnalysisService._round_measure(value)
+        result = TableResultBuilder.round_measure(value)
         assert result == expected
         assert type(result) is type(expected)
 
     def test_bool_is_not_rounded_as_float(self):
         # bool is a subclass of int/float; it must pass through untouched.
-        assert AnalysisService._round_measure(True) is True
-        assert AnalysisService._round_measure(False) is False
+        assert TableResultBuilder.round_measure(True) is True
+        assert TableResultBuilder.round_measure(False) is False
 
 
 class TestNormalizeDatasetSelection:
@@ -474,7 +478,7 @@ async def test_second_identical_call_uses_cache_and_does_not_spawn():
 
 class TestBuildSpendScenario:
     def test_revenue_mode_computes_roi_family(self):
-        result = AnalysisService._build_spend_scenario(
+        result = SpendScenarioFormatter.build(
             model_id="m1",
             channel="search",
             channel_type="paid_media",
@@ -496,7 +500,7 @@ class TestBuildSpendScenario:
         assert result["base_outcome"] == {"mean": 400.0, "ci_lo": 350.0, "ci_hi": 450.0}
 
     def test_kpi_mode_computes_cpik_family(self):
-        result = AnalysisService._build_spend_scenario(
+        result = SpendScenarioFormatter.build(
             model_id="m1",
             channel="search",
             channel_type="paid_media",
@@ -513,7 +517,7 @@ class TestBuildSpendScenario:
         assert result["efficiency_at_new"] == pytest.approx(0.26087, rel=1e-4)
 
     def test_zero_lift_yields_null_efficiency(self):
-        result = AnalysisService._build_spend_scenario(
+        result = SpendScenarioFormatter.build(
             model_id="m1",
             channel="search",
             channel_type="paid_media",
@@ -530,7 +534,7 @@ class TestBuildSpendScenario:
     def test_kpi_negative_marginal_returns_negative_float(self):
         # base_mean=400.0, new_mean=360.0 -> delta=-40.0
         # KPI marginal_efficiency = spend_increase / delta = 20.0 / (-40.0) = -0.5
-        result = AnalysisService._build_spend_scenario(
+        result = SpendScenarioFormatter.build(
             model_id="m1",
             channel="search",
             channel_type="paid_media",
@@ -566,7 +570,7 @@ class TestBuildSpendScenario:
                 "efficiency_at_new",
             }
         )
-        result = AnalysisService._build_spend_scenario(
+        result = SpendScenarioFormatter.build(
             model_id="test-model",
             channel="search",
             channel_type="paid_media",

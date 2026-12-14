@@ -2,7 +2,11 @@ FROM python:3.13-slim
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
-ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 MERIDIAN_ENABLE_JAX_X64=true
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    MERIDIAN_ENABLE_JAX_X64=true \
+    JAX_COMPILATION_CACHE_DIR=/tmp/jax-cache \
+    JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY LICENSE NOTICE ./

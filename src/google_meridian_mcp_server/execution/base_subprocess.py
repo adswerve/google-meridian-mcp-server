@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import signal
 import sys
 from pathlib import Path
 from typing import IO, Any
+
+import orjson
 
 from google_meridian_mcp_server.domain.errors import (
     MeridianMcpError,
@@ -19,6 +20,7 @@ from google_meridian_mcp_server.domain.errors import (
 log = logging.getLogger(__name__)
 
 DEFAULT_WORKDIR_ROOT = "/tmp/mmm-analysis"
+DEFAULT_JAX_CACHE_DIR = "/tmp/jax-cache"
 _LOG_TAIL = 4096
 
 WORKER_MODULE = "google_meridian_mcp_server.execution.worker"
@@ -36,6 +38,8 @@ _HYGIENE_DEFAULTS = {
     "OPENBLAS_NUM_THREADS": "2",
     "MKL_NUM_THREADS": "2",
     "XLA_FLAGS": "--xla_cpu_multi_thread_eigen=true intra_op_parallelism_threads=2",
+    "JAX_COMPILATION_CACHE_DIR": DEFAULT_JAX_CACHE_DIR,
+    "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
 }
 # Applied unconditionally. os.environ stopped being a proxy for operator
 # intent the moment a library began writing to it: jax/__init__.py line 17
@@ -50,8 +54,37 @@ _HYGIENE_OVERRIDES = {
 }
 
 
+def _orjson_default(obj: Any) -> Any:
+    """Pure duck-typed fallback for orjson (server stays pandas/numpy-free)."""
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", "replace")
+    isoformat = getattr(obj, "isoformat", None)
+    if callable(isoformat):
+        return isoformat()
+    tolist = getattr(obj, "tolist", None)
+    if callable(tolist):
+        return tolist()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def orjson_dumps_bytes(payload: Any) -> bytes:
+    """Serialize ``payload`` to compact UTF-8 JSON bytes via ``orjson``."""
+    return orjson.dumps(
+        payload,
+        option=orjson.OPT_SERIALIZE_NUMPY,
+        default=_orjson_default,
+    )
+
+
+def orjson_loads_bytes(raw: bytes) -> Any:
+    """Deserialize UTF-8 JSON bytes via ``orjson``."""
+    return orjson.loads(raw)
+
+
 class BaseSubprocessExecutor:
     WORKER_MODULE = WORKER_MODULE
+    _HYGIENE_DEFAULTS = _HYGIENE_DEFAULTS
+    _orjson_default = staticmethod(_orjson_default)
 
     def __init__(self, *, worker_argv_prefix=None, env_base=None) -> None:
         self._argv_prefix = list(worker_argv_prefix or DEFAULT_WORKER_ARGV_PREFIX)
@@ -76,6 +109,9 @@ class BaseSubprocessExecutor:
         env["MERIDIAN_PARENT_PID"] = str(os.getpid())
         if extra:
             env.update(extra)
+        if env.get("JAX_COMPILATION_CACHE_DIR") == DEFAULT_JAX_CACHE_DIR:
+            with contextlib.suppress(OSError):
+                os.makedirs(DEFAULT_JAX_CACHE_DIR, exist_ok=True)
         return env
 
     def popen_redirect_kwargs(self, log_file: IO) -> dict:
@@ -108,8 +144,8 @@ class BaseSubprocessExecutor:
             )
             raise WorkerFailedError(f"no response (exit {rc})")
         try:
-            payload = json.loads(resp.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+            payload = orjson_loads_bytes(resp.read_bytes())
+        except orjson.JSONDecodeError:
             log.warning(
                 "analysis worker produced bad response (exit %s); log tail:\n%s",
                 rc,

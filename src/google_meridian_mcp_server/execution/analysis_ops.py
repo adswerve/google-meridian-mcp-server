@@ -27,11 +27,18 @@ from google_meridian_mcp_server.domain.errors import (
     MetricNotSupportedError,
     MissingModelDataError,
 )
-from google_meridian_mcp_server.domain.filters import normalize_filters
+from google_meridian_mcp_server.domain.filters import (
+    REVENUE_ONLY_CHANNEL_SUMMARY_TYPES,
+    normalize_filters,
+)
 from google_meridian_mcp_server.domain.optimization import (
     FutureOptimizationConfig,
     OptimizationConfig,
     to_optimize_kwargs,
+)
+from google_meridian_mcp_server.domain.result_builder import (
+    SpendScenarioFormatter,
+    TableResultBuilder,
 )
 from google_meridian_mcp_server.execution import routing
 from google_meridian_mcp_server.meridian.dataset_mapper import (
@@ -39,7 +46,6 @@ from google_meridian_mcp_server.meridian.dataset_mapper import (
     extract_training_datasets,
     filter_records,
 )
-from google_meridian_mcp_server.services.analysis_service import AnalysisService
 
 CHANNEL_SUMMARY_DISPATCH = {
     "baseline_summary_metrics": "get_baseline_summary_metrics",
@@ -49,7 +55,6 @@ CHANNEL_SUMMARY_DISPATCH = {
     "marginal_roi": "get_marginal_roi",
     "marginal_cpik": "get_marginal_cpik",
 }
-REVENUE_ONLY_CHANNEL_SUMMARY_TYPES = frozenset({"roi", "marginal_roi"})
 
 CONTRIBUTION_DISPATCH = {
     "contribution_metrics": "get_contribution_metrics",
@@ -122,8 +127,8 @@ def _dispatch_facade_query(
         raise  # typed errors keep their own code (e.g. invalid_full_funnel_model)
     except Exception as exc:  # worker boundary
         raise MissingModelDataError(model_id, str(exc)) from exc
-    return AnalysisService._build_result(
-        model_id=model_id, output_type=output_type, rows=rows
+    return TableResultBuilder.from_records(
+        rows, model_id=model_id, output_type=output_type
     )
 
 
@@ -197,7 +202,7 @@ def _get_reach_frequency(catalog: Any, model_id: str, params: dict) -> dict:
         raise  # typed errors keep their own code (e.g. invalid_full_funnel_model)
     except Exception as exc:  # worker boundary
         raise MissingModelDataError(model_id, str(exc)) from exc
-    return AnalysisService._build_result(model_id=model_id, rows=rows)
+    return TableResultBuilder.from_records(rows, model_id=model_id)
 
 
 def _get_model_fit(catalog: Any, model_id: str, params: dict) -> dict:
@@ -216,7 +221,7 @@ def _get_model_fit(catalog: Any, model_id: str, params: dict) -> dict:
         raise  # typed errors keep their own code (e.g. invalid_full_funnel_model)
     except Exception as exc:  # worker boundary
         raise MissingModelDataError(model_id, str(exc)) from exc
-    return AnalysisService._build_result(model_id=model_id, rows=rows)
+    return TableResultBuilder.from_records(rows, model_id=model_id)
 
 
 def _get_model_overview(catalog: Any, model_id: str, params: dict) -> dict:
@@ -247,7 +252,7 @@ def _get_channel_data(catalog: Any, model_id: str, params: dict) -> dict:
         geos=filters.geos,
         channels=filters.channels,
     )
-    return AnalysisService._build_result(model_id=model_id, rows=rows)
+    return TableResultBuilder.from_records(rows, model_id=model_id)
 
 
 def _get_training_data(catalog: Any, model_id: str, params: dict) -> dict:
@@ -266,11 +271,11 @@ def _get_training_data(catalog: Any, model_id: str, params: dict) -> dict:
         geos=filters.geos,
         channels=filters.channels,
     )
-    return AnalysisService._build_result(
+    return TableResultBuilder.from_records(
+        rows,
         model_id=model_id,
         dataset=datasets[0] if len(datasets) == 1 else None,
         datasets=datasets,
-        rows=rows,
     )
 
 
@@ -310,7 +315,7 @@ def _get_spend_scenario(catalog: Any, model_id: str, params: dict) -> dict:
     except Exception as exc:  # worker boundary
         raise MissingModelDataError(model_id, str(exc)) from exc
 
-    return AnalysisService._build_spend_scenario(
+    return SpendScenarioFormatter.build(
         model_id=model_id,
         channel=channel,
         channel_type=channel_type,
