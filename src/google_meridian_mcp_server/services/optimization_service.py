@@ -64,7 +64,9 @@ class InvalidOptimizationConfigError(MeridianMcpError):
 
 
 def _slug(model_id: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", model_id).strip(".-")
+    # A run id must start with a letter or digit (the registry's safe-key rule), so no
+    # leading or trailing `.`, `-` or `_`: `_eval/geo-revenue` once gave an unreadable run.
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", model_id).strip("._-")
     slug = re.sub(r"\.{2,}", "-", slug)
     return slug or "model"
 

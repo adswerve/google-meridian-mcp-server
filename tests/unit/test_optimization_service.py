@@ -372,6 +372,19 @@ async def test_submit_envelope_reports_meridian_version_not_backend(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model_id", ["_eval/geo-revenue", "-m", "__m", "_"])
+async def test_a_run_on_a_model_id_led_by_punctuation_can_be_read_back(
+    tmp_path, model_id
+):
+    """A run id must pass the registry's safe-key rule whatever the model id starts with:
+    `_eval/geo-revenue` once gave `_eval-geo-revenue-...`, which every later read refused."""
+    svc, reg = _svc(tmp_path)
+    out = await svc.run_optimization(model_id, {"scenario": {"type": "fixed_budget"}})
+    assert svc.get_status(out["run_id"])["status"] == "queued"
+    assert reg.get_record(out["run_id"]).model_id == model_id
+
+
+@pytest.mark.asyncio
 async def test_get_status_reports_meridian_version_not_backend(tmp_path):
     svc, reg = _svc(tmp_path)
     out = await svc.run_optimization("m", {"scenario": {"type": "fixed_budget"}})
