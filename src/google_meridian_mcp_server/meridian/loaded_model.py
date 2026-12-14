@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from google_meridian_mcp_server.domain.errors import InvalidFullFunnelModelError
+from google_meridian_mcp_server.meridian.input_reader import InputDatasetReader
 from google_meridian_mcp_server.meridian.metadata import ModelMetadataInspector
 from google_meridian_mcp_server.meridian.response_curve_engine import (
     ResponseCurveEngine,
@@ -127,6 +128,7 @@ class LoadedModel:
         self.summaries = PosteriorSummaryEngine(mmm, self.analyzers, self.metadata)
         self.curves = ResponseCurveEngine(mmm, self.analyzers, self.metadata)
         self.dynamics = StaticDynamicsCache(self.analyzers, self.metadata)
+        self.datasets = InputDatasetReader(mmm, self.metadata)
         self._facade: AnalyzerFacade | None = None
         self._optimizer: OptimizerFacade | None = None
 

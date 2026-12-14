@@ -10,6 +10,13 @@ import numpy as np
 import pandas as pd
 
 from google_meridian_mcp_server.domain.filters import TRAINING_DATASETS
+from google_meridian_mcp_server.meridian.input_reader import (
+    CHANNEL_DATA_COLUMNS as _CHANNEL_DATA_COLUMNS,
+)
+from google_meridian_mcp_server.meridian.input_reader import (
+    CHANNEL_DATA_SOURCES as _CHANNEL_DATA_SOURCES,
+)
+from google_meridian_mcp_server.meridian.input_reader import InputDatasetReader
 
 _TIME_COLUMNS = ("time", "media_time")
 _CHANNEL_SUFFIX = "_channel"
@@ -74,53 +81,10 @@ def extract_training_dataset(mmm: Any, dataset: str) -> list[dict]:
 
 def extract_training_datasets(mmm: Any, datasets: Sequence[str]) -> list[dict]:
     """Extract and merge multiple training datasets from a Meridian model."""
-    if not datasets:
-        raise ValueError("At least one dataset must be requested")
-
-    ordered_datasets = list(dict.fromkeys(datasets))
-    invalid_datasets = [
-        dataset for dataset in ordered_datasets if dataset not in TRAINING_DATASETS
-    ]
-    if invalid_datasets:
-        raise ValueError(f"Unknown dataset '{invalid_datasets[0]}'")
-
-    merged: pd.DataFrame | None = None
-    missing_datasets: list[str] = []
-
-    for dataset in ordered_datasets:
-        data_array = getattr(mmm.input_data, dataset, None)
-        if data_array is None:
-            missing_datasets.append(dataset)
-            continue
-
-        current = data_array.to_dataframe(name=dataset).reset_index()
-        if merged is None:
-            merged = current
-            continue
-
-        join_keys = [
-            column
-            for column in current.columns
-            if column != dataset and column in merged.columns
-        ]
-        if not join_keys:
-            raise ValueError(
-                f"Unable to merge dataset '{dataset}' because it shares no dimension columns with prior selections"
-            )
-        merged = merged.merge(current, how="outer", on=join_keys)
-
-    if merged is None:
+    df = InputDatasetReader(mmm).read_training_datasets(datasets)
+    if df.empty:
         return []
-
-    for dataset in missing_datasets:
-        if dataset not in merged.columns:
-            merged[dataset] = None
-
-    ordered_columns = [
-        column for column in merged.columns if column not in ordered_datasets
-    ] + ordered_datasets
-    merged = merged.reindex(columns=ordered_columns)
-    return _df_to_records(merged)
+    return _df_to_records(df)
 
 
 def dataset_to_records(ds: Any, var_name: str | None = None) -> list[dict]:
@@ -175,86 +139,21 @@ def _to_python(v: Any) -> Any:
     return v
 
 
-_CHANNEL_DATA_COLUMNS = [
-    "channel",
-    "channel_type",
-    "geo",
-    "time",
-    "impressions",
-    "spend",
-    "reach",
-    "frequency",
-    "rf_spend",
-    "value",
-]
-
-# (channel_type, channel_coord, [(array_attr, value_column), ...])
-_CHANNEL_DATA_SOURCES = [
-    (
-        "paid_media",
-        "media_channel",
-        [("media", "impressions"), ("media_spend", "spend")],
-    ),
-    (
-        "rf",
-        "rf_channel",
-        [("reach", "reach"), ("frequency", "frequency"), ("rf_spend", "rf_spend")],
-    ),
-    ("organic_media", "organic_media_channel", [("organic_media", "impressions")]),
-    (
-        "organic_rf",
-        "organic_rf_channel",
-        [("organic_reach", "reach"), ("organic_frequency", "frequency")],
-    ),
-    ("non_media", "non_media_channel", [("non_media_treatments", "value")]),
-]
-
-
-def _channel_long_frame(
-    array: Any, channel_coord: str, value_column: str
-) -> pd.DataFrame | None:
-    if array is None:
-        return None
-    frame = array.to_dataframe(name=value_column).reset_index()
-    if channel_coord not in frame.columns:
-        return None
-    frame = frame.rename(columns={channel_coord: "channel"})
-    if "media_time" in frame.columns:
-        frame = frame.rename(columns={"media_time": "time"})
-    keep = [c for c in ("channel", "geo", "time", value_column) if c in frame.columns]
-    return frame[keep]
-
-
 def extract_channel_data(mmm: Any) -> list[dict]:
     """Extract every channel-keyed input as one unified long table."""
-    input_data = mmm.input_data
-    type_frames: list[pd.DataFrame] = []
-
-    for channel_type, channel_coord, sources in _CHANNEL_DATA_SOURCES:
-        merged: pd.DataFrame | None = None
-        for array_attr, value_column in sources:
-            frame = _channel_long_frame(
-                getattr(input_data, array_attr, None), channel_coord, value_column
-            )
-            if frame is None:
-                continue
-            if merged is None:
-                merged = frame
-            else:
-                join_keys = [
-                    c
-                    for c in merged.columns
-                    if c in frame.columns and c not in (value_column,)
-                ]
-                merged = merged.merge(frame, how="outer", on=join_keys)
-        if merged is None:
-            continue
-        merged["channel_type"] = channel_type
-        type_frames.append(merged)
-
-    if not type_frames:
+    df = InputDatasetReader(mmm).read_channel_data()
+    if df.empty:
         return []
+    return _df_to_records(df)
 
-    combined = pd.concat(type_frames, ignore_index=True, sort=False)
-    combined = combined.reindex(columns=_CHANNEL_DATA_COLUMNS)
-    return _df_to_records(combined)
+
+__all__ = [
+    "TRAINING_DATASETS",
+    "_CHANNEL_DATA_COLUMNS",
+    "_CHANNEL_DATA_SOURCES",
+    "dataset_to_records",
+    "extract_channel_data",
+    "extract_training_dataset",
+    "extract_training_datasets",
+    "filter_records",
+]
