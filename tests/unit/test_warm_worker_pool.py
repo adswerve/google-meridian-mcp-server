@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import signal
 import sys
@@ -152,11 +153,24 @@ async def test_concurrent_callers_during_prewarm_respect_pool_size(fake_pool_fac
 
 
 @pytest.mark.asyncio
-async def test_prewarm_boot_failure_releases_slot_and_does_not_hang(fake_pool_factory):
+async def test_prewarm_boot_failure_releases_slot_and_does_not_hang(
+    fake_pool_factory, caplog
+):
     pool = await fake_pool_factory(prewarm=True, pool_size=2)
     pool._env_base["FAKE_BOOT_FAIL"] = "1"
-    pool.start_prewarm()
-    await asyncio.sleep(0.1)
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_meridian_mcp_server.execution.warm_worker_pool",
+    ):
+        pool.start_prewarm()
+        await asyncio.sleep(0.1)
+
+    assert any(
+        r.levelno == logging.WARNING
+        and "analysis worker failed during boot" in r.message
+        and "WORKER_START pid=" in r.message
+        for r in caplog.records
+    )
 
     # Pre-warm failed, first run should spawn a new one and succeed if we override env.
     pool._env_base["FAKE_BOOT_FAIL"] = "0"
@@ -291,7 +305,7 @@ async def test_run_forwards_catalog_entry_if_provided(fake_pool_factory):
 
 @pytest.mark.asyncio
 async def test_boot_timeout_kills_hanging_worker_and_releases_slot(
-    fake_pool_factory, tmp_path
+    fake_pool_factory, tmp_path, caplog
 ):
     pool = await fake_pool_factory(
         prewarm=False,
@@ -300,8 +314,12 @@ async def test_boot_timeout_kills_hanging_worker_and_releases_slot(
         env_base={"FAKE_BOOT_HANG": "1"},
     )
 
-    with pytest.raises(WorkerTimeoutError):
-        await pool.run("op", "model-a", {})
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_meridian_mcp_server.execution.warm_worker_pool",
+    ):
+        with pytest.raises(WorkerTimeoutError):
+            await pool.run("op", "model-a", {})
 
     # Extract hanging worker PID from its stderr log and confirm it was killed & reaped.
     logs = list(tmp_path.glob("worker-*.log"))
@@ -310,6 +328,13 @@ async def test_boot_timeout_kills_hanging_worker_and_releases_slot(
     assert "WORKER_START pid=" in log_text
     hanging_pid = int(log_text.split("WORKER_START pid=")[1].splitlines()[0])
     assert not _pid_alive(hanging_pid)
+
+    assert any(
+        r.levelno == logging.WARNING
+        and "analysis worker failed during boot" in r.message
+        and f"WORKER_START pid={hanging_pid}" in r.message
+        for r in caplog.records
+    )
 
     # Pool slot must have been released so a subsequent call succeeds.
     pool._env_base["FAKE_BOOT_HANG"] = "0"
@@ -515,3 +540,16 @@ async def test_shutdown_drains_prewarm_idle_and_busy_workers(
     # In-flight task must settle cleanly (not hang).
     with pytest.raises((WorkerFailedError, asyncio.CancelledError)):
         await asyncio.wait_for(busy_task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_pre_send_serialization_error_does_not_leak_pool_slot(fake_pool_factory):
+    pool = await fake_pool_factory(prewarm=False, pool_size=1, run_timeout=5.0)
+
+    with pytest.raises(TypeError):
+        await pool.run("op", "model-a", {"bad": object()})
+
+    # The slot must be returned cleanly so a subsequent call succeeds without hanging.
+    res = await asyncio.wait_for(pool.run("op", "model-a", {}), timeout=2.0)
+    assert "worker_pid" in res
+    assert pool.total_spawns == 1
