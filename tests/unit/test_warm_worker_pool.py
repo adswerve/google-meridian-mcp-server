@@ -180,3 +180,54 @@ async def test_recycles_worker_when_rss_exceeds_threshold(fake_pool_factory):
     res3 = await pool.run("op", "model-a", {})
     assert res3["worker_pid"] != pid1
     assert pool.total_spawns == 2
+
+
+@pytest.mark.asyncio
+async def test_run_forwards_catalog_entry_if_provided(fake_pool_factory):
+    pool = await fake_pool_factory(prewarm=False, pool_size=1)
+
+    from google_meridian_mcp_server.domain.models import (
+        ModelCatalogEntry,
+    )
+
+    entry = ModelCatalogEntry(
+        model_id="model-with-entry",
+        display_name="Test Model",
+        source_backend="test",
+        source_path="/fake",
+        model_format="test",
+    )
+
+    # We will read req.json from within the fake worker, we can just intercept it there.
+    # The FAKE_WORKER just reads stdin, writes ok... actually FAKE_WORKER doesn't verify req content.
+    # But wait, we can't easily assert the file contents from FAKE_WORKER without changing it.
+    # Let's just mock write_text instead... wait, workdir is created inside.
+    # We can patch pathlib.Path.write_text to intercept it.
+
+    import json
+    from pathlib import Path
+    from unittest import mock
+
+    orig_write_text = Path.write_text
+
+    intercepted_req = None
+
+    def mock_write_text(self, data, encoding=None, errors=None):
+        nonlocal intercepted_req
+        if self.name == "req.json":
+            intercepted_req = json.loads(data)
+        return orig_write_text(self, data, encoding=encoding, errors=errors)
+
+    with mock.patch("pathlib.Path.write_text", new=mock_write_text):
+        await pool.run("op", "model-with-entry", {}, catalog_entry=entry)
+
+    assert intercepted_req is not None
+    assert "catalog_entry" in intercepted_req
+    assert intercepted_req["catalog_entry"]["model_id"] == "model-with-entry"
+
+    intercepted_req = None
+    with mock.patch("pathlib.Path.write_text", new=mock_write_text):
+        await pool.run("op", "model-without-entry", {})
+
+    assert intercepted_req is not None
+    assert "catalog_entry" not in intercepted_req

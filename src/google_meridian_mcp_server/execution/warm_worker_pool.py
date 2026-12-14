@@ -15,6 +15,10 @@ from google_meridian_mcp_server.domain.errors import (
     WorkerFailedError,
     WorkerTimeoutError,
 )
+from google_meridian_mcp_server.domain.models import (
+    ModelCatalogEntry,
+    serialize_catalog_entry,
+)
 from google_meridian_mcp_server.execution.base_subprocess import BaseSubprocessExecutor
 
 log = logging.getLogger(__name__)
@@ -137,7 +141,7 @@ class WarmWorkerPool(BaseSubprocessExecutor):
         model_id: str,
         params: dict[str, Any],
         *,
-        catalog_entry=None,
+        catalog_entry: ModelCatalogEntry | None = None,
     ) -> dict[str, Any]:
         slot = None
         async with self._cond:
@@ -178,10 +182,11 @@ class WarmWorkerPool(BaseSubprocessExecutor):
         keep = False
 
         try:
+            req_data = {"operation": operation, "model_id": model_id, "params": params}
+            if catalog_entry is not None:
+                req_data["catalog_entry"] = serialize_catalog_entry(catalog_entry)
             req.write_text(
-                json.dumps(
-                    {"operation": operation, "model_id": model_id, "params": params}
-                ),
+                json.dumps(req_data),
                 encoding="utf-8",
             )
 
@@ -264,11 +269,6 @@ class WarmWorkerPool(BaseSubprocessExecutor):
         finally:
             if not keep:
                 shutil.rmtree(workdir, ignore_errors=True)
-            else:
-                # If discarding cleanly, unlink the log. If keeping, retain log.
-                # Oh wait, the task brief says:
-                # "On failure or timeout (when discarding a worker), retain `worker-<uuid>.log` on disk ... on clean recycle, unlink `worker-<uuid>.log`"
-                pass
 
     def _decode(self, rc, resp, logp):
         if not resp.exists():
