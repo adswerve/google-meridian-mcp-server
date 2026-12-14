@@ -40,14 +40,16 @@ DEFAULT_FILTERS = {
 
 
 class FakeRunner:
-    """Stand-in for ``SyncSubprocessExecutor``: records calls, returns a stub."""
+    """Stand-in for ``WarmWorkerPool``: records calls, returns a stub."""
 
     def __init__(self, result_factory=None):
         self.calls: list[tuple[str, str, dict]] = []
+        self.catalog_entries: list[object] = []
         self._result_factory = result_factory
 
-    async def run(self, operation, model_id, params):
+    async def run(self, operation, model_id, params, *, catalog_entry=None):
         self.calls.append((operation, model_id, params))
+        self.catalog_entries.append(catalog_entry)
         if self._result_factory is not None:
             return self._result_factory(operation, model_id, params)
         return {
@@ -863,3 +865,10 @@ async def test_funnel_breakdown_reports_the_filters_it_does_not_read():
         "exp", "channel_breakdown", {"use_kpi": True, "include_non_paid": True}
     )
     assert set(breakdown["ignored_filters"]) == {"include_non_paid"}
+
+
+async def test_analysis_service_without_discovery_omits_catalog_entry():
+    runner = FakeRunner()
+    service = AnalysisService(runner=runner)
+    await service.get_model_fit("m1", None)
+    assert runner.catalog_entries == [None]

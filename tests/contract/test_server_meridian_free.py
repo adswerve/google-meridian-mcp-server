@@ -44,16 +44,17 @@ SCRIPT = textwrap.dedent("""
     os.environ["LOCAL_MODELS_ROOT"]=tempfile.mkdtemp()   # empty → list_models returns []
     from fastmcp import Client
     from google_meridian_mcp_server.server import mcp
-    from google_meridian_mcp_server.execution.sync_subprocess_executor import (
-        SyncSubprocessExecutor,
+    from google_meridian_mcp_server.execution.warm_worker_pool import (
+        WarmWorkerPool,
     )
 
     # Stub the subprocess runner so the analysis dispatch path (routing,
     # AnalysisService, result cache) runs for real on the server side,
     # without spawning the real worker subprocess or needing a fitted model.
-    async def _stub_run(self, operation, model_id, params):
+    async def _stub_run(self, operation, model_id, params, *, catalog_entry=None):
         return {"model_id": model_id, "columns": [], "rows": [], "row_count": 0}
-    SyncSubprocessExecutor.run = _stub_run
+    WarmWorkerPool.run = _stub_run
+    WarmWorkerPool.start_prewarm = lambda self: None
 
     async def main():
         async with Client(mcp) as c:

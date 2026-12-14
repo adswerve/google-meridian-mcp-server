@@ -184,6 +184,7 @@ class AnalysisService:
         literal directly.
         """
         cache_params = params
+        entry = None
         if self._discovery is not None:
             entry = await lookup_catalog_entry(self._discovery, model_id)
             # Cache key only -- the worker never needs the version.
@@ -194,7 +195,10 @@ class AnalysisService:
                 log.debug("Cache hit: %s / %s", name, model_id)
                 return hit
 
-        result = await self._runner.run(name, model_id, params)
+        if entry is not None:
+            result = await self._runner.run(name, model_id, params, catalog_entry=entry)
+        else:
+            result = await self._runner.run(name, model_id, params)
 
         if self._cache:
             self._cache.put(name, model_id, cache_params, result)

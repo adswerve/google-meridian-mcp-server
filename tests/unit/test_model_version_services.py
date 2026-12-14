@@ -53,6 +53,7 @@ class _Discovery:
 class _Runner:
     def __init__(self, result=None):
         self.calls = []
+        self.catalog_entries = []
         self._result = result or {
             "model_id": "m",
             "columns": [],
@@ -60,8 +61,9 @@ class _Runner:
             "row_count": 0,
         }
 
-    async def run(self, operation, model_id, params):
+    async def run(self, operation, model_id, params, *, catalog_entry=None):
         self.calls.append((operation, model_id, params))
+        self.catalog_entries.append(catalog_entry)
         return self._result
 
 
@@ -239,3 +241,29 @@ def test_tool_factories_wire_the_discovery_cache(tmp_path):
     )
     assert tools_module._analysis_service(ctx)._discovery is discovery
     assert tools_module._optimization_service(ctx)._discovery is discovery
+
+
+async def test_analysis_service_forwards_catalog_entry_to_runner():
+    entry = _entry("v1")
+    runner = _Runner()
+    svc = AnalysisService(runner, discovery=_Discovery(entry))
+    await svc.get_model_fit("m", None)
+    assert runner.catalog_entries == [entry]
+
+
+async def test_optimization_service_preflight_still_works_without_catalog_entry(
+    tmp_path,
+):
+    discovery = _Discovery(_entry("v1"))
+    runner = _Runner(_preflight())
+    cfg = RuntimeConfig(
+        persistence_backend="local",
+        local_models_root=str(tmp_path),
+        optimization_runs_root=str(tmp_path / "runs"),
+    )
+    reg = LocalOptimizationRunRegistry(str(tmp_path / "runs"))
+    svc = OptimizationService(runner, reg, _Executor(), cfg, discovery=discovery)
+    res = await svc.run_optimization("m", {"scenario": {"type": "fixed_budget"}})
+    assert res["run_id"]
+    assert runner.calls[0][0] == "preflight_optimization"
+    assert runner.catalog_entries == [None]
