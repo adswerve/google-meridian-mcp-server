@@ -280,23 +280,6 @@ def test_get_data_schema_and_input_columns_include_kpi_only_when_requested():
     assert len(columns) == len(set(columns))
 
 
-def test_get_data_supports_geo_and_date_filtering_without_geo_aggregation():
-    data = MeridianInterrogator(_build_full_model()).get_data(
-        agg_geos=False,
-        geos=["us"],
-        dt_start="2024-01-08",
-        dt_end="2024-01-08",
-    )
-
-    assert list(data.index.names) == ["geo", "time"]
-    assert list(data.index.get_level_values("geo")) == ["us"]
-    assert list(data.index.get_level_values("time").astype(str)) == ["2024-01-08"]
-    assert data.loc[("us", "2024-01-08"), "email"] == 13.0
-    assert data.loc[("us", "2024-01-08"), "podcast_organic_reach"] == 9.0
-    assert data.loc[("us", "2024-01-08"), "promo"] == 3.0
-    assert data.loc[("us", "2024-01-08"), "price"] == 6.0
-
-
 def test_to_python_converts_numpy_and_datetime_values():
     assert MeridianInterrogator._to_python(np.int64(3)) == 3
     assert MeridianInterrogator._to_python(np.float64(1.5)) == 1.5

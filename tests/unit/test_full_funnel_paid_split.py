@@ -9,12 +9,15 @@ import xarray as xr
 
 from google_meridian_mcp_server.domain.filters import AnalysisFilters
 from google_meridian_mcp_server.meridian.analyzer_facade import AnalyzerFacade
+from google_meridian_mcp_server.meridian.summary_engine import PosteriorSummaryEngine
 
 
 def _facade_with_split(direct, indirect):
     facade = AnalyzerFacade.__new__(AnalyzerFacade)
+    summaries = PosteriorSummaryEngine.__new__(PosteriorSummaryEngine)
     split = SimpleNamespace(direct=direct, indirect=indirect)
-    facade._funnel_split = lambda filters, *, aggregate_times: split
+    summaries.funnel_split = lambda filters, *, aggregate_times: split
+    facade._summaries = summaries
     return facade
 
 
