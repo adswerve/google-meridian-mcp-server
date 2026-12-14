@@ -7,7 +7,6 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,25 +32,7 @@ from google_meridian_mcp_server.execution.worker import (
 
 class _FakePoolCatalog:
     def __init__(self) -> None:
-        self.scoped_entries_seen: list[ModelCatalogEntry] = []
-        self.current_scoped: dict[str, ModelCatalogEntry] = {}
         self.loaded: list[str] = []
-
-    @contextmanager
-    def scoped_entry(self, entry: ModelCatalogEntry | None):
-        if entry is None:
-            yield
-            return
-        self.scoped_entries_seen.append(entry)
-        prev = self.current_scoped.get(entry.model_id)
-        self.current_scoped[entry.model_id] = entry
-        try:
-            yield
-        finally:
-            if prev is None:
-                self.current_scoped.pop(entry.model_id, None)
-            else:
-                self.current_scoped[entry.model_id] = prev
 
     def loaded_model_ids(self) -> list[str]:
         return list(self.loaded)
@@ -116,7 +97,12 @@ def test_run_analysis_loop_serves_multiple_requests_and_exits_on_eof(
     catalog = _FakePoolCatalog()
 
     def fake_run_op(
-        cat: Any, operation: str, model_id: str, params: dict[str, Any]
+        cat: Any,
+        operation: str,
+        model_id: str,
+        params: dict[str, Any],
+        *,
+        entry: ModelCatalogEntry | None = None,
     ) -> dict[str, Any]:
         if model_id not in cat.loaded:
             cat.loaded.append(model_id)
@@ -187,13 +173,18 @@ def test_run_analysis_loop_passes_catalog_entry_and_falls_back_when_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     catalog = _FakePoolCatalog()
-    observed_scoped: list[ModelCatalogEntry | None] = []
+    observed_entries: list[ModelCatalogEntry | None] = []
 
     def fake_run_op(
-        cat: Any, operation: str, model_id: str, params: dict[str, Any]
+        cat: Any,
+        operation: str,
+        model_id: str,
+        params: dict[str, Any],
+        *,
+        entry: ModelCatalogEntry | None = None,
     ) -> dict[str, Any]:
-        observed_scoped.append(cat.current_scoped.get(model_id))
-        return {"resolved_via_entry": model_id in cat.current_scoped}
+        observed_entries.append(entry)
+        return {"resolved_via_entry": entry is not None}
 
     monkeypatch.setattr(analysis_ops_mod, "run_operation", fake_run_op)
 
@@ -238,9 +229,7 @@ def test_run_analysis_loop_passes_catalog_entry_and_falls_back_when_absent(
     rc = run_analysis_loop(stdin, proto_out, catalog=catalog, preimport_meridian=False)
     assert rc == 0
 
-    assert catalog.scoped_entries_seen == [entry]
-    assert observed_scoped == [entry, None]
-    assert catalog.current_scoped == {}
+    assert observed_entries == [entry, None]
 
     assert json.loads(resp_with_entry.read_text(encoding="utf-8")) == {
         "ok": True,

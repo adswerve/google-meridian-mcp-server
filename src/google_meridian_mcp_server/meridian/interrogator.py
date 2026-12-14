@@ -2,21 +2,15 @@
 
 from __future__ import annotations
 
-import warnings
-from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
+from datetime import date
 from typing import Any, Literal, Protocol
 
-import numpy as np
 import pandas as pd
 
-from google_meridian_mcp_server.domain.errors import InvalidFullFunnelModelError
 from google_meridian_mcp_server.domain.optimization import resolve_use_kpi
-from google_meridian_mcp_server.meridian.dataset_mapper import (
-    TRAINING_DATASETS,
-    dataset_to_records,
-)
-from google_meridian_mcp_server.meridian.full_funnel.decomposition import rest_label
+from google_meridian_mcp_server.meridian.loaded_model import AnalyzerSet, LoadedModel
+from google_meridian_mcp_server.meridian.metadata import ModelMetadataInspector
 
 
 class _AsksForAnObjective(Protocol):
@@ -28,118 +22,94 @@ class _AsksForAnObjective(Protocol):
 class MeridianInterrogator:
     """Shared accessors over a loaded Meridian model."""
 
-    def __init__(self, mmm: Any, mediators: Mapping[str, Any] | None = None) -> None:
-        self._mmm = mmm
-        self._analyzer = None
-        # Full funnel: stage-1 mediator models keyed by the stage-2 organic channel
-        # they model. Sorted so every derived list is deterministic.
-        self._mediators: dict[str, Any] = dict(sorted((mediators or {}).items()))
-        self._direct_analyzer = None
-        self._single_mediator_analyzers: dict[str, Any] = {}
-        self._stage1_analyzers: dict[str, Any] = {}
+    def __init__(
+        self,
+        mmm: LoadedModel | Any,
+        mediators: Mapping[str, Any] | None = None,
+    ) -> None:
+        if isinstance(mmm, LoadedModel):
+            self._loaded: LoadedModel | None = mmm
+            self._mmm = mmm.mmm
+            self._mediators: dict[str, Any] = dict(mmm.mediators)
+            self._analyzers = mmm.analyzers
+            self._metadata = mmm.metadata
+        else:
+            self._loaded = None
+            self._mmm = mmm
+            # Full funnel: stage-1 mediator models keyed by the stage-2 organic channel
+            # they model. Sorted so every derived list is deterministic.
+            self._mediators = dict(sorted((mediators or {}).items()))
+            self._analyzers = AnalyzerSet(mmm, self._mediators)
+            self._metadata = ModelMetadataInspector(mmm, self._mediators)
+
+    def _ensure_analyzers(self) -> AnalyzerSet:
+        analyzers = getattr(self, "_analyzers", None)
+        if analyzers is None:
+            analyzers = AnalyzerSet(self._mmm, getattr(self, "_mediators", None))
+            self._analyzers = analyzers
+        return analyzers
+
+    def _ensure_metadata(self) -> ModelMetadataInspector:
+        metadata = getattr(self, "_metadata", None)
+        if metadata is None:
+            metadata = ModelMetadataInspector(
+                self._mmm, getattr(self, "_mediators", None)
+            )
+            self._metadata = metadata
+        return metadata
 
     @property
     def is_full_funnel(self) -> bool:
-        return bool(self._mediators)
+        metadata = getattr(self, "_metadata", None)
+        if metadata is not None:
+            return metadata.is_full_funnel
+        return bool(getattr(self, "_mediators", {}))
 
     @property
     def mediator_names(self) -> list[str]:
-        return list(self._mediators)
+        metadata = getattr(self, "_metadata", None)
+        if metadata is not None:
+            return metadata.mediator_names
+        return list(sorted(getattr(self, "_mediators", {})))
 
     def mediator_channels(self, name: str) -> list[str]:
         """Paid channels driving this mediator, in the stage-2 model's paid order."""
-        driving = {
-            str(c) for c in self._mediators[name].input_data.get_all_paid_channels()
-        }
-        return [
-            str(c)
-            for c in self._mmm.input_data.get_all_paid_channels()
-            if str(c) in driving
-        ]
+        return self._ensure_metadata().mediator_channels(name)
 
     def paid_channels(self) -> list[str]:
         """Paid channels in Meridian order (media, then RF)."""
-        return [str(c) for c in self._mmm.input_data.get_all_paid_channels()]
+        return self._ensure_metadata().paid_channels()
 
     def all_channels(self) -> list[str]:
         """All channels in include_non_paid_channels=True column order."""
-        return [str(c) for c in self._mmm.input_data.get_all_channels()]
+        return self._ensure_metadata().all_channels()
 
     @property
     def rest_labels(self) -> dict[str, str]:
-        return {name: rest_label(name) for name in self._mediators}
-
-    def _build_full_funnel_analyzer(self, mediators: Mapping[str, Any]):
-        from google_meridian_mcp_server.meridian.full_funnel import analyzer as ff_mod
-
-        try:
-            with warnings.catch_warnings():
-                # Google's constructor passes the deprecated `meridian` kwarg on to
-                # its own tensors builder; the warning is theirs and not actionable.
-                warnings.filterwarnings(
-                    "ignore",
-                    message="The `meridian` argument is deprecated",
-                    category=DeprecationWarning,
-                )
-                return ff_mod.AnalyzerFullFunnel(
-                    meridian=self._mmm, mediator_models=dict(mediators)
-                )
-        except ValueError as exc:  # Google's constructor validation
-            raise InvalidFullFunnelModelError(str(exc)) from exc
+        return self._ensure_metadata().rest_labels
 
     def _get_analyzer(self):
-        if self._analyzer is None:
-            if self._mediators:
-                self._analyzer = self._build_full_funnel_analyzer(self._mediators)
-            else:
-                from meridian.analysis import analyzer as analyzer_mod
-
-                self._analyzer = analyzer_mod.Analyzer(self._mmm)
-        return self._analyzer
+        return self._ensure_analyzers().primary
 
     def _get_direct_analyzer(self):
         """Plain stage-2 analyzer (direct effects only); the analyzer itself if single."""
-        if not self._mediators:
-            return self._get_analyzer()
-        if self._direct_analyzer is None:
-            from meridian.analysis import analyzer as analyzer_mod
-
-            self._direct_analyzer = analyzer_mod.Analyzer(
-                model_context=self._mmm.model_context,
-                inference_data=self._mmm.inference_data,
-            )
-        return self._direct_analyzer
+        return self._ensure_analyzers().direct
 
     def _get_single_mediator_analyzer(self, name: str):
-        if len(self._mediators) == 1:
-            return self._get_analyzer()  # identical; avoids a second JIT compile
-        if name not in self._single_mediator_analyzers:
-            self._single_mediator_analyzers[name] = self._build_full_funnel_analyzer(
-                {name: self._mediators[name]}
-            )
-        return self._single_mediator_analyzers[name]
+        return self._ensure_analyzers().single_mediator(name)
 
     def _get_stage1_analyzer(self, name: str):
         """Plain analyzer over one mediator model (native mediator units)."""
-        if name not in self._stage1_analyzers:
-            from meridian.analysis import analyzer as analyzer_mod
-
-            mediator = self._mediators[name]
-            self._stage1_analyzers[name] = analyzer_mod.Analyzer(
-                model_context=mediator.model_context,
-                inference_data=mediator.inference_data,
-            )
-        return self._stage1_analyzers[name]
+        return self._ensure_analyzers().stage1(name)
 
     def is_national(self) -> bool:
-        value = getattr(self._mmm, "is_national", False)
-        return bool(value() if callable(value) else value)
+        return self._ensure_metadata().is_national()
 
     def has_revenue_per_kpi(self) -> bool:
-        return getattr(self._mmm.input_data, "revenue_per_kpi", None) is not None
+        return self._ensure_metadata().has_revenue_per_kpi()
 
     def has_rf_channels(self) -> bool:
-        return len(self.get_data_inputs()["rf_media"]) > 0
+        return self._ensure_metadata().has_rf_channels()
 
     # What this interrogator is asked for, which only words a refused objective.
     objective_purpose: Literal["analysis", "optimization"] = "analysis"
@@ -158,154 +128,37 @@ class MeridianInterrogator:
         )
 
     def get_geos_info(self) -> pd.DataFrame:
-        input_data = self._mmm.input_data
-        geos = getattr(input_data, "geo", None)
-        population = getattr(input_data, "population", None)
-        if geos is None or population is None:
-            return pd.DataFrame(columns=["geo", "population"])
-
-        return pd.DataFrame(
-            {
-                "geo": self._coord_values("geo"),
-                "population": self._numeric_values(population),
-            }
-        ).sort_values("population", ascending=False, ignore_index=True)
+        return self._ensure_metadata().get_geos_info()
 
     def geo_names(self) -> list[str]:
-        geos = self.get_geos_info()
-        if "geo" not in geos.columns:
-            return []
-        return [str(geo) for geo in geos["geo"].tolist()]
+        return self._ensure_metadata().geo_names()
 
     def get_time_values(self) -> list[str]:
-        return [str(value) for value in self._raw_coord_values("time")]
+        return self._ensure_metadata().get_time_values()
+
+    def get_time_dates(self) -> tuple[date, ...]:
+        return self._ensure_metadata().get_time_dates()
+
+    def get_media_time_dates(self) -> tuple[date, ...]:
+        return self._ensure_metadata().get_media_time_dates()
 
     def get_data_inputs(self) -> dict[str, list[str]]:
-        return {
-            "media": self._coord_values("media_channel"),
-            "rf_media": self._coord_values("rf_channel"),
-            "non_media": self._coord_values("non_media_channel"),
-            "organic_media": self._coord_values("organic_media_channel"),
-            "organic_rf_media": self._coord_values("organic_rf_channel"),
-            "controls": self._coord_values("control_variable"),
-        }
+        return self._ensure_metadata().get_data_inputs()
 
     def get_data_schema(self, include_kpi: bool = False) -> dict[str, dict | list[str]]:
-        input_data = self._mmm.input_data
-        media_channels = self._coord_values("media_channel")
-        rf_channels = self._coord_values("rf_channel")
-
-        schema: dict[str, dict | list[str]] = OrderedDict(
-            {
-                "media": OrderedDict(
-                    {
-                        "impressions": media_channels,
-                        "spend": [f"{channel}_spend" for channel in media_channels],
-                    }
-                ),
-                "rf_media": OrderedDict(
-                    {
-                        "reach": [f"{channel}_reach" for channel in rf_channels],
-                        "frequency": [
-                            f"{channel}_frequency" for channel in rf_channels
-                        ],
-                        "spend": [f"{channel}_rf_spend" for channel in rf_channels],
-                    }
-                ),
-                "non_media": self._coord_values("non_media_channel"),
-                "organic_media": self._coord_values("organic_media_channel"),
-                "organic_rf_media": self._coord_values("organic_rf_channel"),
-                "controls": self._coord_values("control_variable"),
-            }
-        )
-
-        if include_kpi:
-            schema["kpi"] = (
-                ["kpi"] if getattr(input_data, "kpi", None) is not None else []
-            )
-            schema["population"] = (
-                ["population"]
-                if getattr(input_data, "population", None) is not None
-                else []
-            )
-            schema["revenue_per_kpi"] = (
-                ["revenue_per_kpi"]
-                if getattr(input_data, "revenue_per_kpi", None) is not None
-                else []
-            )
-
-        return schema
+        return self._ensure_metadata().get_data_schema(include_kpi=include_kpi)
 
     def get_available_training_datasets(self) -> list[str]:
-        input_data = self._mmm.input_data
-        return [
-            dataset
-            for dataset in TRAINING_DATASETS
-            if getattr(input_data, dataset, None) is not None
-        ]
+        return self._ensure_metadata().get_available_training_datasets()
 
     def get_input_column_names(self, include_kpi: bool = True) -> list[str]:
-        return self._flatten_schema_values(
-            self.get_data_schema(include_kpi=include_kpi)
-        )
+        return self._ensure_metadata().get_input_column_names(include_kpi=include_kpi)
 
     def get_model_overview(self) -> dict[str, Any]:
-        time_values = self.get_time_values()
-        data_inputs = self.get_data_inputs()
-        media_channels = data_inputs["media"]
-        rf_channels = data_inputs["rf_media"]
-        organic_media = data_inputs["organic_media"]
-        organic_rf = data_inputs["organic_rf_media"]
-        geo_rows = dataset_to_records(self.get_geos_info())
-        has_kpi = getattr(self._mmm.input_data, "kpi", None) is not None
-        has_revenue = getattr(self._mmm.input_data, "revenue_per_kpi", None) is not None
-        metric_views: list[str] = []
-        if has_kpi:
-            metric_views.append("kpi")
-        if has_revenue:
-            metric_views.append("revenue")
+        return self._ensure_metadata().get_model_overview()
 
-        overview = {
-            "model_type": "national" if self.is_national() else "geo",
-            "is_national": self.is_national(),
-            "time": {
-                "start": time_values[0] if time_values else None,
-                "end": time_values[-1] if time_values else None,
-                "count": len(time_values),
-                "values": time_values,
-            },
-            "geo_count": len(geo_rows),
-            "geo_names": [str(row["geo"]) for row in geo_rows],
-            "total_population": (
-                sum(row["population"] for row in geo_rows) if geo_rows else None
-            ),
-            "geos": geo_rows,
-            "data_inputs": data_inputs,
-            "media_channels": media_channels,
-            "rf_channels": rf_channels,
-            "total_channels": len(media_channels) + len(rf_channels),
-            "organic_media": organic_media,
-            "organic_rf": organic_rf,
-            "data_schema": self.get_data_schema(include_kpi=True),
-            "input_column_names": self.get_input_column_names(include_kpi=True),
-            "available_training_datasets": self.get_available_training_datasets(),
-            "metric_views": metric_views,
-            "has_revenue_per_kpi": has_revenue,
-        }
-        overview["funnel"] = "full_funnel" if self.is_full_funnel else "single"
-        if self.is_full_funnel:
-            labels = self.rest_labels
-            overview["full_funnel"] = {
-                "mediators": [
-                    {
-                        "name": name,
-                        "driven_by": self.mediator_channels(name),
-                        "brand_equity_label": labels[name],
-                    }
-                    for name in self.mediator_names
-                ]
-            }
-        return overview
+    def size_features(self) -> dict[str, int]:
+        return self._ensure_metadata().size_features()
 
     def get_data(
         self,
@@ -358,7 +211,7 @@ class MeridianInterrogator:
         return data
 
     def _coord_values(self, attr: str) -> list[str]:
-        return [str(value) for value in self._raw_coord_values(attr)]
+        return self._ensure_metadata()._coord_values(attr)
 
     def _build_population_df(self) -> pd.DataFrame:
         input_data = self._mmm.input_data
@@ -540,40 +393,6 @@ class MeridianInterrogator:
 
         return result
 
-    def _raw_coord_values(self, attr: str) -> list[Any]:
-        values = getattr(self._mmm.input_data, attr, None)
-        if values is None:
-            return []
-
-        raw = np.asarray(values).reshape(-1).tolist()
-        if not isinstance(raw, list):
-            raw = [raw]
-        return [self._to_python(value) for value in raw]
-
-    def _numeric_values(self, values: Any) -> list[int | float]:
-        numeric = []
-        for value in np.asarray(values).reshape(-1).tolist():
-            parsed = self._to_python(value)
-            numeric.append(parsed if isinstance(parsed, (int, float)) else 0)
-        return numeric
-
-    def _flatten_schema_values(self, schema: dict[str, dict | list[str]]) -> list[str]:
-        flattened: list[str] = []
-
-        def _append(values: Iterable[str]) -> None:
-            for value in values:
-                if value not in flattened:
-                    flattened.append(value)
-
-        for value in schema.values():
-            if isinstance(value, dict):
-                for nested in value.values():
-                    _append(nested)
-                continue
-            _append(value)
-
-        return flattened
-
     @staticmethod
     def _filter_data_by_date_range(
         data: pd.DataFrame, dt_start: str | None, dt_end: str | None
@@ -601,16 +420,4 @@ class MeridianInterrogator:
         except TypeError:
             return data.to_dataframe()
 
-    @staticmethod
-    def _to_python(value: Any) -> Any:
-        if isinstance(value, pd.Timestamp):
-            return value.isoformat()
-        if isinstance(value, np.datetime64):
-            return pd.Timestamp(value).isoformat()
-        if isinstance(value, np.integer):
-            return int(value)
-        if isinstance(value, np.floating):
-            return float(value)
-        if isinstance(value, np.bool_):
-            return bool(value)
-        return value
+    _to_python = staticmethod(ModelMetadataInspector._to_python)

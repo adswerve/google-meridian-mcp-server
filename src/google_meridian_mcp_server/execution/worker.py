@@ -8,7 +8,6 @@ import resource
 import sys
 import threading
 import traceback
-from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any, TextIO
 
@@ -122,11 +121,13 @@ def run_analysis(request_path: str, response_path: str, *, catalog: Any) -> int:
 
     rc = 0
     try:
-        ctx = catalog.scoped_entry(entry) if entry is not None else nullcontext()
-        with ctx:
-            result = analysis_ops.run_operation(
-                catalog, req["operation"], req["model_id"], req["params"]
-            )
+        result = analysis_ops.run_operation(
+            catalog,
+            req["operation"],
+            req["model_id"],
+            req["params"],
+            entry=entry,
+        )
         payload: dict[str, Any] = {"ok": True, "result": result}
     except MeridianMcpError as err:
         payload = {"ok": False, "error": err.to_payload()}  # normal outcome -> rc 0

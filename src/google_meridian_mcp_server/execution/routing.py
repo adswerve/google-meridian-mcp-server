@@ -25,6 +25,9 @@ _PERMITTED = {
 
 
 def model_size_features(interrogator: Any) -> dict[str, int]:
+    size_features_fn = getattr(interrogator, "size_features", None)
+    if callable(size_features_fn):
+        return size_features_fn()
     inputs = interrogator.get_data_inputs()
     n_channels = len(inputs["media"]) + len(inputs["rf_media"])
     posterior = interrogator._mmm.inference_data.posterior

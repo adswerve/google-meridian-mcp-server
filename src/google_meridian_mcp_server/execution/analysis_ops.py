@@ -31,6 +31,7 @@ from google_meridian_mcp_server.domain.filters import (
     REVENUE_ONLY_CHANNEL_SUMMARY_TYPES,
     normalize_filters,
 )
+from google_meridian_mcp_server.domain.models import ModelCatalogEntry
 from google_meridian_mcp_server.domain.optimization import (
     FutureOptimizationConfig,
     OptimizationConfig,
@@ -112,10 +113,25 @@ def sanitize_nan(obj: Any) -> Any:
     return obj
 
 
+def _catalog_call(
+    method: Callable[..., Any],
+    model_id: str,
+    entry: ModelCatalogEntry | None,
+) -> Any:
+    if entry is None:
+        return method(model_id)
+    return method(model_id, entry=entry)
+
+
 def _dispatch_facade_query(
-    catalog: Any, model_id: str, params: dict, dispatch: dict[str, str]
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    dispatch: dict[str, str],
+    *,
+    entry: ModelCatalogEntry | None = None,
 ) -> dict:
-    facade = catalog.get_facade(model_id)
+    facade = _catalog_call(catalog.get_facade, model_id, entry)
     filters = normalize_filters(params["filters"])
     output_type = params["output_type"]
     if output_type not in dispatch:
@@ -132,36 +148,74 @@ def _dispatch_facade_query(
     )
 
 
-def _get_contribution(catalog: Any, model_id: str, params: dict) -> dict:
-    return _dispatch_facade_query(catalog, model_id, params, CONTRIBUTION_DISPATCH)
+def _get_contribution(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
+    return _dispatch_facade_query(
+        catalog, model_id, params, CONTRIBUTION_DISPATCH, entry=entry
+    )
 
 
-def _get_channel_summary(catalog: Any, model_id: str, params: dict) -> dict:
+def _get_channel_summary(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
     output_type = params["output_type"]
     if output_type in REVENUE_ONLY_CHANNEL_SUMMARY_TYPES:
-        interrogator = catalog.get_interrogator(model_id)
+        interrogator = _catalog_call(catalog.get_interrogator, model_id, entry)
         if not interrogator.has_revenue_per_kpi():
             raise MetricNotSupportedError(
                 model_id,
                 output_type,
                 "model has no revenue_per_kpi; ROI metrics require revenue",
             )
-    return _dispatch_facade_query(catalog, model_id, params, CHANNEL_SUMMARY_DISPATCH)
+    return _dispatch_facade_query(
+        catalog, model_id, params, CHANNEL_SUMMARY_DISPATCH, entry=entry
+    )
 
 
-def _get_adstock_decay(catalog: Any, model_id: str, params: dict) -> dict:
-    return _dispatch_facade_query(catalog, model_id, params, RESPONSE_DYNAMICS_DISPATCH)
+def _get_adstock_decay(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
+    return _dispatch_facade_query(
+        catalog, model_id, params, RESPONSE_DYNAMICS_DISPATCH, entry=entry
+    )
 
 
-def _get_response_curves(catalog: Any, model_id: str, params: dict) -> dict:
-    return _dispatch_facade_query(catalog, model_id, params, RESPONSE_CURVE_DISPATCH)
+def _get_response_curves(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
+    return _dispatch_facade_query(
+        catalog, model_id, params, RESPONSE_CURVE_DISPATCH, entry=entry
+    )
 
 
-def _get_funnel_breakdown(catalog: Any, model_id: str, params: dict) -> dict:
+def _get_funnel_breakdown(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
     output_type = params["output_type"]
     if output_type not in FUNNEL_BREAKDOWN_DISPATCH:
         raise InvalidOutputTypeError(output_type, sorted(FUNNEL_BREAKDOWN_DISPATCH))
-    facade = catalog.get_facade(model_id)
+    facade = _catalog_call(catalog.get_facade, model_id, entry)
     if not facade.is_full_funnel:
         raise MetricNotSupportedError(
             model_id,
@@ -183,18 +237,26 @@ def _get_funnel_breakdown(catalog: Any, model_id: str, params: dict) -> dict:
             model_id,
             f"unknown channel(s) {', '.join(unknown)}; valid: {', '.join(valid)}",
         )
-    return _dispatch_facade_query(catalog, model_id, params, FUNNEL_BREAKDOWN_DISPATCH)
+    return _dispatch_facade_query(
+        catalog, model_id, params, FUNNEL_BREAKDOWN_DISPATCH, entry=entry
+    )
 
 
-def _get_reach_frequency(catalog: Any, model_id: str, params: dict) -> dict:
-    interrogator = catalog.get_interrogator(model_id)
+def _get_reach_frequency(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
+    interrogator = _catalog_call(catalog.get_interrogator, model_id, entry)
     if not interrogator.has_rf_channels():
         raise MetricNotSupportedError(
             model_id,
             "reach_frequency",
             "model has no reach & frequency channels",
         )
-    facade = catalog.get_facade(model_id)
+    facade = _catalog_call(catalog.get_facade, model_id, entry)
     filters = normalize_filters(params["filters"])
     try:
         rows = facade.get_reach_frequency(filters)
@@ -205,16 +267,24 @@ def _get_reach_frequency(catalog: Any, model_id: str, params: dict) -> dict:
     return TableResultBuilder.from_records(rows, model_id=model_id)
 
 
-def _get_model_fit(catalog: Any, model_id: str, params: dict) -> dict:
+def _get_model_fit(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
     filters = normalize_filters(params["filters"])
     if filters.geos:
-        valid_geos = set(catalog.get_interrogator(model_id).geo_names())
+        valid_geos = set(
+            _catalog_call(catalog.get_interrogator, model_id, entry).geo_names()
+        )
         unknown = [geo for geo in filters.geos if geo not in valid_geos]
         if unknown:
             raise MissingModelDataError(
                 model_id, f"unknown geo(s): {', '.join(unknown)}"
             )
-    facade = catalog.get_facade(model_id)
+    facade = _catalog_call(catalog.get_facade, model_id, entry)
     try:
         rows = facade.get_model_fit(filters)
     except MeridianMcpError:
@@ -224,8 +294,14 @@ def _get_model_fit(catalog: Any, model_id: str, params: dict) -> dict:
     return TableResultBuilder.from_records(rows, model_id=model_id)
 
 
-def _get_model_overview(catalog: Any, model_id: str, params: dict) -> dict:
-    interrogator = catalog.get_interrogator(model_id)
+def _get_model_overview(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
+    interrogator = _catalog_call(catalog.get_interrogator, model_id, entry)
     try:
         overview = interrogator.get_model_overview()
     except MeridianMcpError:
@@ -237,10 +313,16 @@ def _get_model_overview(catalog: Any, model_id: str, params: dict) -> dict:
     return {"model_id": model_id, **overview}
 
 
-def _get_channel_data(catalog: Any, model_id: str, params: dict) -> dict:
+def _get_channel_data(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
     filters = normalize_filters(params["filters"])
     try:
-        rows = extract_channel_data(catalog.resolve(model_id))
+        rows = extract_channel_data(_catalog_call(catalog.resolve, model_id, entry))
     except MeridianMcpError:
         raise  # typed errors keep their own code (e.g. invalid_full_funnel_model)
     except Exception as exc:  # worker boundary
@@ -255,11 +337,19 @@ def _get_channel_data(catalog: Any, model_id: str, params: dict) -> dict:
     return TableResultBuilder.from_records(rows, model_id=model_id)
 
 
-def _get_training_data(catalog: Any, model_id: str, params: dict) -> dict:
+def _get_training_data(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
     filters = normalize_filters(params["filters"])
     datasets: list[str] = params["datasets"]
     try:
-        rows = extract_training_datasets(catalog.resolve(model_id), datasets)
+        rows = extract_training_datasets(
+            _catalog_call(catalog.resolve, model_id, entry), datasets
+        )
     except MeridianMcpError:
         raise  # typed errors keep their own code (e.g. invalid_full_funnel_model)
     except Exception as exc:  # worker boundary
@@ -279,9 +369,15 @@ def _get_training_data(catalog: Any, model_id: str, params: dict) -> dict:
     )
 
 
-def _get_spend_scenario(catalog: Any, model_id: str, params: dict) -> dict:
+def _get_spend_scenario(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
     filters = normalize_filters(params["filters"])
-    facade = catalog.get_facade(model_id)
+    facade = _catalog_call(catalog.get_facade, model_id, entry)
     channel = params["channel"]
     spend_increase = params["spend_increase"]
     base_spend = params.get("base_spend")
@@ -328,9 +424,15 @@ def _get_spend_scenario(catalog: Any, model_id: str, params: dict) -> dict:
     )
 
 
-def _preflight_optimization(catalog: Any, model_id: str, params: dict) -> dict:
+def _preflight_optimization(
+    catalog: Any,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
     config_dict = params["config"]
-    facade = catalog.get_optimizer_facade(model_id)
+    facade = _catalog_call(catalog.get_optimizer_facade, model_id, entry)
 
     validation_error: dict[str, Any] | None = None
     use_kpi: bool | None = None
@@ -369,7 +471,7 @@ def _preflight_optimization(catalog: Any, model_id: str, params: dict) -> dict:
     }
 
 
-ANALYSIS_OPS: dict[str, Callable[[Any, str, dict], dict]] = {
+ANALYSIS_OPS: dict[str, Callable[..., dict]] = {
     "get_contribution": _get_contribution,
     "get_channel_summary": _get_channel_summary,
     "get_adstock_decay": _get_adstock_decay,
@@ -385,8 +487,15 @@ ANALYSIS_OPS: dict[str, Callable[[Any, str, dict], dict]] = {
 }
 
 
-def run_operation(catalog: Any, operation: str, model_id: str, params: dict) -> dict:
+def run_operation(
+    catalog: Any,
+    operation: str,
+    model_id: str,
+    params: dict,
+    *,
+    entry: ModelCatalogEntry | None = None,
+) -> dict:
     fn = ANALYSIS_OPS.get(operation)
     if fn is None:
         raise InvalidOutputTypeError(operation, sorted(ANALYSIS_OPS))
-    return fn(catalog, model_id, params)
+    return fn(catalog, model_id, params, entry=entry)

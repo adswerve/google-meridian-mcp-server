@@ -1,4 +1,4 @@
-"""Unit tests for ModelCatalog bounded LRU, composite fingerprint reload, and scoped entries."""
+"""Unit tests for ModelCatalog bounded LRU, composite fingerprint reload, and explicit entries."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import pytest
 from google_meridian_mcp_server.domain.models import MediatorFile, ModelCatalogEntry
 from google_meridian_mcp_server.meridian import catalog as catalog_mod
 from google_meridian_mcp_server.meridian.catalog import ModelCatalog
+from google_meridian_mcp_server.meridian.full_funnel import analyzer as ff_mod
 
 
 def _make_entry(
@@ -52,17 +53,29 @@ def _patch_loaders(monkeypatch: pytest.MonkeyPatch):
     )
 
     class _FakeFacade:
-        def __init__(self, mmm, mediators=None):
-            self.mmm = mmm
-            self.mediators = mediators
+        def __init__(self, loaded_or_mmm, mediators=None):
+            if hasattr(loaded_or_mmm, "mmm") and hasattr(loaded_or_mmm, "analyzers"):
+                self.loaded = loaded_or_mmm
+                self.mmm = loaded_or_mmm.mmm
+                self.mediators = loaded_or_mmm.mediators
+            else:
+                self.loaded = None
+                self.mmm = loaded_or_mmm
+                self.mediators = mediators
 
         def _get_analyzer(self):
             return "fake-analyzer"
 
     class _FakeOptimizerFacade:
-        def __init__(self, mmm, mediators=None):
-            self.mmm = mmm
-            self.mediators = mediators
+        def __init__(self, loaded_or_mmm, mediators=None):
+            if hasattr(loaded_or_mmm, "mmm") and hasattr(loaded_or_mmm, "analyzers"):
+                self.loaded = loaded_or_mmm
+                self.mmm = loaded_or_mmm.mmm
+                self.mediators = loaded_or_mmm.mediators
+            else:
+                self.loaded = None
+                self.mmm = loaded_or_mmm
+                self.mediators = mediators
 
         def _get_analyzer(self):
             return "fake-optimizer-analyzer"
@@ -71,6 +84,9 @@ def _patch_loaders(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(catalog_mod, "load_full_funnel", load_ff)
     monkeypatch.setattr(catalog_mod, "AnalyzerFacade", _FakeFacade)
     monkeypatch.setattr(catalog_mod, "OptimizerFacade", _FakeOptimizerFacade)
+    monkeypatch.setattr(
+        ff_mod, "AnalyzerFullFunnel", mock.Mock(return_value="fake-ff-analyzer")
+    )
     return load_single, load_ff
 
 
@@ -178,23 +194,23 @@ def test_same_fingerprint_hits_cache_without_reloading(monkeypatch):
     load_single.assert_called_once()
 
 
-def test_scoped_entry_clears_after_context_and_reuses_within_call(monkeypatch):
+def test_explicit_entry_bypasses_discovery_and_subsequent_call_falls_back(monkeypatch):
     load_single, _ = _patch_loaders(monkeypatch)
     entry = _make_entry("m1", etag="v1")
     discovery = mock.MagicMock()
     discovery.get_model.return_value = entry
 
     catalog = ModelCatalog(discovery, _make_materialization())
+    assert not hasattr(catalog, "scoped_entry")
 
-    with catalog.scoped_entry(entry):
-        interrogator = catalog.get_interrogator("m1")
-        facade = catalog.get_facade("m1")
+    interrogator = catalog.get_interrogator("m1", entry=entry)
+    facade = catalog.get_facade("m1", entry=entry)
 
     assert interrogator is facade
     discovery.get_model.assert_not_called()
     load_single.assert_called_once()
 
-    # After context exits, a call without scoped_entry falls back to DiscoveryCache.
+    # A call without explicit entry falls back to DiscoveryCache.
     facade_after = catalog.get_facade("m1")
     assert facade_after is facade
     discovery.get_model.assert_called_once_with("m1")
