@@ -126,3 +126,45 @@ def test_analysis_runner_config_from_env(monkeypatch, tmp_path):
 
     cfg = load_config()
     assert cfg.analysis_worker_timeout == 600.0
+
+
+def test_runtime_config_pool_defaults_and_env_parsing(
+    sample_runtime_config, monkeypatch, tmp_path
+):
+    cfg = sample_runtime_config
+    assert cfg.analysis_pool_size == 2
+    assert cfg.worker_max_loaded_models == 3
+    assert cfg.worker_max_calls == 100
+    assert cfg.worker_max_rss_mib == 2048
+    assert cfg.analysis_pool_prewarm is True
+
+    monkeypatch.setenv("PERSISTENCE_BACKEND", "local")
+    monkeypatch.setenv("LOCAL_MODELS_ROOT", str(tmp_path))
+    monkeypatch.setenv("ANALYSIS_POOL_SIZE", "4")
+    monkeypatch.setenv("WORKER_MAX_LOADED_MODELS", "5")
+    monkeypatch.setenv("WORKER_MAX_CALLS", "50")
+    monkeypatch.setenv("WORKER_MAX_RSS_MIB", "1024")
+    monkeypatch.setenv("ANALYSIS_POOL_PREWARM", "false")
+    from google_meridian_mcp_server.config import load_config
+
+    parsed = load_config()
+    assert parsed.analysis_pool_size == 4
+    assert parsed.worker_max_loaded_models == 5
+    assert parsed.worker_max_calls == 50
+    assert parsed.worker_max_rss_mib == 1024
+    assert parsed.analysis_pool_prewarm is False
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "analysis_pool_size",
+        "worker_max_loaded_models",
+        "worker_max_calls",
+        "worker_max_rss_mib",
+    ],
+)
+@pytest.mark.parametrize("bad_value", [0, -1])
+def test_runtime_config_rejects_non_positive_pool_settings(field, bad_value):
+    with pytest.raises(ValidationError):
+        RuntimeConfig(**_local_kwargs(**{field: bad_value}))

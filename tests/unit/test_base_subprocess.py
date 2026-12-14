@@ -90,3 +90,30 @@ def test_child_env_forces_jax_and_x64_regardless_of_ambient_environment(monkeypa
     assert MERIDIAN_BACKEND == "jax"
     assert env["MERIDIAN_BACKEND"] == "jax"
     assert env["MERIDIAN_ENABLE_JAX_X64"] == "true"
+
+
+def test_child_env_sets_jax_and_blas_thread_defaults_without_clobbering_operator_env(
+    monkeypatch,
+):
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "XLA_FLAGS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    env = BaseSubprocessExecutor().child_env()
+    assert env["OMP_NUM_THREADS"] == "2"
+    assert env["OPENBLAS_NUM_THREADS"] == "2"
+    assert env["MKL_NUM_THREADS"] == "2"
+    assert (
+        env["XLA_FLAGS"]
+        == "--xla_cpu_multi_thread_eigen=true intra_op_parallelism_threads=2"
+    )
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    monkeypatch.setenv("XLA_FLAGS", "--custom")
+    preserved = BaseSubprocessExecutor().child_env()
+    assert preserved["OMP_NUM_THREADS"] == "4"
+    assert preserved["XLA_FLAGS"] == "--custom"

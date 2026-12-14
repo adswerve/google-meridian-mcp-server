@@ -19,6 +19,10 @@ MERIDIAN_BACKEND = "jax"
 _HYGIENE_DEFAULTS = {
     "TF_NUM_INTRAOP_THREADS": "2",
     "TF_NUM_INTEROP_THREADS": "2",
+    "OMP_NUM_THREADS": "2",
+    "OPENBLAS_NUM_THREADS": "2",
+    "MKL_NUM_THREADS": "2",
+    "XLA_FLAGS": "--xla_cpu_multi_thread_eigen=true intra_op_parallelism_threads=2",
 }
 # Applied unconditionally. os.environ stopped being a proxy for operator
 # intent the moment a library began writing to it: jax/__init__.py line 17

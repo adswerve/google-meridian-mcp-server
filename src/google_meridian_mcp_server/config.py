@@ -47,4 +47,9 @@ def load_config() -> RuntimeConfig:
         cloud_run_job_cpu=os.getenv("CLOUD_RUN_JOB_CPU"),
         cloud_run_job_gpu=os.getenv("CLOUD_RUN_JOB_GPU"),
         analysis_worker_timeout=float(os.getenv("ANALYSIS_WORKER_TIMEOUT", "300")),
+        analysis_pool_size=int(os.getenv("ANALYSIS_POOL_SIZE", "2")),
+        worker_max_loaded_models=int(os.getenv("WORKER_MAX_LOADED_MODELS", "3")),
+        worker_max_calls=int(os.getenv("WORKER_MAX_CALLS", "100")),
+        worker_max_rss_mib=int(os.getenv("WORKER_MAX_RSS_MIB", "2048")),
+        analysis_pool_prewarm=_read_bool("ANALYSIS_POOL_PREWARM", True),
     )

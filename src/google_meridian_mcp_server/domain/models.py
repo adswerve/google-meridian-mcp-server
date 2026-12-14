@@ -80,6 +80,11 @@ class RuntimeConfig(BaseModel):
 
     # Analysis subprocess runner
     analysis_worker_timeout: float = 300.0
+    analysis_pool_size: int = 2
+    worker_max_loaded_models: int = 3
+    worker_max_calls: int = 100
+    worker_max_rss_mib: int = 2048
+    analysis_pool_prewarm: bool = True
 
     @field_validator("transport")
     @classmethod
@@ -126,6 +131,14 @@ class RuntimeConfig(BaseModel):
             raise ValueError("OPTIMIZATION_MAX_PARALLEL must be positive")
         if self.optimization_poll_interval_seconds <= 0:
             raise ValueError("OPTIMIZATION_POLL_INTERVAL_SECONDS must be positive")
+        for value, env_name in (
+            (self.analysis_pool_size, "ANALYSIS_POOL_SIZE"),
+            (self.worker_max_loaded_models, "WORKER_MAX_LOADED_MODELS"),
+            (self.worker_max_calls, "WORKER_MAX_CALLS"),
+            (self.worker_max_rss_mib, "WORKER_MAX_RSS_MIB"),
+        ):
+            if value <= 0:
+                raise ValueError(f"{env_name} must be positive")
 
         if self.optimization_tier != OptimizationMode.LOCAL.value:
             if self.persistence_backend != PersistenceBackend.GCS.value:
