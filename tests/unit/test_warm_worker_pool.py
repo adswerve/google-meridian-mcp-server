@@ -1,12 +1,25 @@
 import asyncio
+import os
+import signal
 import sys
 
 import pytest
 
+from google_meridian_mcp_server.domain.errors import (
+    MeridianMcpError,
+    WorkerFailedError,
+    WorkerTimeoutError,
+)
 from google_meridian_mcp_server.execution.warm_worker_pool import WarmWorkerPool
 
 FAKE_WORKER = """
 import sys, json, time, os
+
+sys.stderr.write(f"WORKER_START pid={os.getpid()}\\n")
+sys.stderr.flush()
+
+if os.environ.get("FAKE_BOOT_HANG") == "1":
+    time.sleep(30)
 
 delay = float(os.environ.get("FAKE_BOOT_DELAY", "0.0"))
 if delay > 0:
@@ -26,29 +39,75 @@ while True:
     req_msg = json.loads(line)
     req_path = req_msg["req"]
     resp_path = req_msg["resp"]
-    
+
     with open(req_path, "r") as f:
         req_data = json.load(f)
-        
+
     model_id = req_data.get("model_id")
-    
-    with open(resp_path, "w") as f:
-        json.dump({"ok": True, "result": {"worker_pid": os.getpid(), "model_id": model_id}}, f)
-        
+    params = req_data.get("params") or {}
+
+    if params.get("crash"):
+        sys.stderr.write(f"WORKER_CRASH pid={os.getpid()}\\n")
+        sys.stderr.flush()
+        os._exit(1)
+
+    if params.get("sleep"):
+        sys.stderr.write(f"WORKER_SLEEP pid={os.getpid()}\\n")
+        sys.stderr.flush()
+        time.sleep(float(params["sleep"]))
+
     rc = 0
+    if params.get("domain_error"):
+        resp_payload = {
+            "ok": False,
+            "error": {
+                "error_code": "invalid_filters",
+                "message": "bad filter",
+                "details": {},
+            },
+        }
+    elif params.get("internal_error"):
+        rc = 1
+        resp_payload = {
+            "ok": False,
+            "error": {
+                "error_code": "internal_error",
+                "message": "boom",
+                "details": {},
+            },
+        }
+    else:
+        resp_payload = {
+            "ok": True,
+            "result": {"worker_pid": os.getpid(), "model_id": model_id},
+        }
+
+    with open(resp_path, "w") as f:
+        json.dump(resp_payload, f)
+
     call_count += 1
-    
+
     rss_mib = int(os.environ.get("FAKE_CALL_RSS_MIB", "100"))
     if call_count > 1 and os.environ.get("FAKE_CALL_RSS_MIB_INC"):
         rss_mib += int(os.environ.get("FAKE_CALL_RSS_MIB_INC")) * (call_count - 1)
-        
+
     sys.stdout.write(json.dumps({"ok": True, "rc": rc, "rss_mib": rss_mib, "models": [model_id]}) + "\\n")
     sys.stdout.flush()
 """
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 @pytest.fixture
-def fake_pool_factory(tmp_path):
+async def fake_pool_factory(tmp_path):
     pools = []
 
     async def factory(**kwargs):
@@ -61,11 +120,8 @@ def fake_pool_factory(tmp_path):
 
     yield factory
 
-    async def cleanup():
-        for pool in pools:
-            await pool.shutdown()
-
-    asyncio.run(cleanup())
+    for pool in pools:
+        await pool.shutdown()
 
 
 @pytest.mark.asyncio
@@ -231,3 +287,219 @@ async def test_run_forwards_catalog_entry_if_provided(fake_pool_factory):
 
     assert intercepted_req is not None
     assert "catalog_entry" not in intercepted_req
+
+
+@pytest.mark.asyncio
+async def test_boot_timeout_kills_hanging_worker_and_releases_slot(
+    fake_pool_factory, tmp_path
+):
+    pool = await fake_pool_factory(
+        prewarm=False,
+        pool_size=1,
+        run_timeout=0.2,
+        env_base={"FAKE_BOOT_HANG": "1"},
+    )
+
+    with pytest.raises(WorkerTimeoutError):
+        await pool.run("op", "model-a", {})
+
+    # Extract hanging worker PID from its stderr log and confirm it was killed & reaped.
+    logs = list(tmp_path.glob("worker-*.log"))
+    assert logs, "expected worker log to exist"
+    log_text = logs[0].read_text(encoding="utf-8")
+    assert "WORKER_START pid=" in log_text
+    hanging_pid = int(log_text.split("WORKER_START pid=")[1].splitlines()[0])
+    assert not _pid_alive(hanging_pid)
+
+    # Pool slot must have been released so a subsequent call succeeds.
+    pool._env_base["FAKE_BOOT_HANG"] = "0"
+    res = await pool.run("op", "model-a", {})
+    assert res["worker_pid"] != hanging_pid
+    assert pool.total_spawns == 2
+
+
+@pytest.mark.asyncio
+async def test_timeout_kills_only_timed_out_worker_and_retains_workdir(
+    fake_pool_factory, tmp_path
+):
+    pool = await fake_pool_factory(prewarm=False, pool_size=2, run_timeout=0.25)
+
+    # Warm up two workers so we know both PIDs ahead of time.
+    r1, r2 = await asyncio.gather(
+        pool.run("op", "model-a", {"sleep": 0.05}),
+        pool.run("op", "model-b", {"sleep": 0.05}),
+    )
+    pid_a = r1["worker_pid"]
+    pid_b = r2["worker_pid"]
+    assert pid_a != pid_b
+
+    # Slow call on model-a (affinity -> pid_a) times out; fast call on model-b succeeds.
+    slow_task = asyncio.create_task(pool.run("op", "model-a", {"sleep": 5.0}))
+    fast_task = asyncio.create_task(pool.run("op", "model-b", {"sleep": 0.05}))
+
+    fast_res = await fast_task
+    assert fast_res["worker_pid"] == pid_b
+
+    with pytest.raises(WorkerTimeoutError):
+        await slow_task
+
+    assert not _pid_alive(pid_a)
+    assert _pid_alive(pid_b)
+
+    # Timed-out call's workdir (containing req.json) and worker log must be retained.
+    retained_dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
+    assert len(retained_dirs) == 1
+    assert (retained_dirs[0] / "req.json").exists()
+
+    logs = list(tmp_path.glob("worker-*.log"))
+    assert any(
+        f"WORKER_SLEEP pid={pid_a}" in p.read_text(encoding="utf-8") for p in logs
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancellation_kills_worker_and_releases_pool_slot(fake_pool_factory):
+    pool = await fake_pool_factory(prewarm=False, pool_size=1, run_timeout=5.0)
+
+    # Prime worker so we know its PID.
+    res1 = await pool.run("op", "model-a", {})
+    pid1 = res1["worker_pid"]
+
+    # Launch a long-running call and cancel it while in flight.
+    in_flight = asyncio.create_task(pool.run("op", "model-a", {"sleep": 5.0}))
+    await asyncio.sleep(0.08)
+    in_flight.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await in_flight
+
+    assert not _pid_alive(pid1)
+
+    # Slot must be released so a subsequent call succeeds on a fresh worker.
+    res2 = await asyncio.wait_for(pool.run("op", "model-a", {}), timeout=2.0)
+    assert res2["worker_pid"] != pid1
+    assert pool.total_spawns == 2
+
+
+@pytest.mark.asyncio
+async def test_dead_idle_worker_retries_once_transparently(fake_pool_factory):
+    pool = await fake_pool_factory(prewarm=False, pool_size=1, run_timeout=5.0)
+
+    res1 = await pool.run("op", "model-a", {})
+    pid1 = res1["worker_pid"]
+    assert pool.total_spawns == 1
+
+    # Externally SIGKILL the idle worker.
+    os.kill(pid1, signal.SIGKILL)
+    await asyncio.sleep(0.05)
+
+    # Next call must detect the dead idle worker, discard it, spawn a fresh one, and succeed.
+    res2 = await pool.run("op", "model-a", {})
+    assert res2["worker_pid"] != pid1
+    assert pool.total_spawns == 2
+
+
+@pytest.mark.asyncio
+async def test_mid_call_crash_raises_worker_failed_without_retry(
+    fake_pool_factory, tmp_path
+):
+    pool = await fake_pool_factory(prewarm=False, pool_size=1, run_timeout=5.0)
+
+    with pytest.raises(WorkerFailedError):
+        await pool.run("op", "model-a", {"crash": True})
+
+    # Must NOT retry on mid-call crash.
+    assert pool.total_spawns == 1
+
+    # Workdir must be retained for postmortem.
+    retained_dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
+    assert len(retained_dirs) == 1
+    assert (retained_dirs[0] / "req.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_domain_error_reuses_worker_while_internal_error_recycles_it(
+    fake_pool_factory, tmp_path
+):
+    pool = await fake_pool_factory(prewarm=False, pool_size=1, run_timeout=5.0)
+
+    res1 = await pool.run("op", "model-a", {})
+    pid1 = res1["worker_pid"]
+
+    # Domain error (rc == 0): raises MeridianMcpError, reuses worker, cleans workdir.
+    with pytest.raises(MeridianMcpError) as exc_domain:
+        await pool.run("op", "model-a", {"domain_error": True})
+    assert exc_domain.value.error_code == "invalid_filters"
+    assert [p for p in tmp_path.iterdir() if p.is_dir()] == []
+
+    res2 = await pool.run("op", "model-a", {})
+    assert res2["worker_pid"] == pid1
+    assert pool.total_spawns == 1
+
+    # Internal error (rc == 1): raises MeridianMcpError, retires worker, retains workdir.
+    with pytest.raises(MeridianMcpError) as exc_internal:
+        await pool.run("op", "model-a", {"internal_error": True})
+    assert exc_internal.value.error_code == "internal_error"
+    assert not _pid_alive(pid1)
+
+    retained_dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
+    assert len(retained_dirs) == 1
+    assert (retained_dirs[0] / "req.json").exists()
+
+    # Next call spawns a fresh worker.
+    res3 = await pool.run("op", "model-a", {})
+    assert res3["worker_pid"] != pid1
+    assert pool.total_spawns == 2
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_prewarm_idle_and_busy_workers(
+    fake_pool_factory, tmp_path
+):
+    # Part 1: shutdown drains an in-flight pre-warm worker cleanly.
+    prewarm_dir = tmp_path / "prewarm"
+    prewarm_pool = await fake_pool_factory(
+        prewarm=True,
+        pool_size=1,
+        run_timeout=5.0,
+        workdir_root=prewarm_dir,
+        env_base={"FAKE_BOOT_HANG": "1"},
+    )
+    prewarm_pool.start_prewarm()
+    await asyncio.sleep(0.08)
+    await prewarm_pool.shutdown()
+
+    prewarm_logs = list(prewarm_dir.glob("worker-*.log"))
+    if prewarm_logs:
+        text = prewarm_logs[0].read_text(encoding="utf-8")
+        if "WORKER_START pid=" in text:
+            prewarm_pid = int(text.split("WORKER_START pid=")[1].splitlines()[0])
+            assert not _pid_alive(prewarm_pid)
+
+    # Part 2: shutdown drains both an idle worker and an in-flight busy worker.
+    pool = await fake_pool_factory(prewarm=True, pool_size=2, run_timeout=5.0)
+    pool.start_prewarm()
+
+    # Warm up two workers: one will stay idle, one will run an in-flight slow call.
+    r1, r2 = await asyncio.gather(
+        pool.run("op", "model-a", {"sleep": 0.05}),
+        pool.run("op", "model-b", {"sleep": 0.05}),
+    )
+    pid_idle = r1["worker_pid"]
+    pid_busy = r2["worker_pid"]
+    assert pid_idle != pid_busy
+    assert _pid_alive(pid_idle)
+    assert _pid_alive(pid_busy)
+
+    # Start an in-flight call on model-b (pid_busy), leaving pid_idle in idle pool.
+    busy_task = asyncio.create_task(pool.run("op", "model-b", {"sleep": 5.0}))
+    await asyncio.sleep(0.08)
+
+    await pool.shutdown()
+
+    # Both idle and busy worker PIDs must be dead and reaped (zero orphaned PIDs).
+    assert not _pid_alive(pid_idle)
+    assert not _pid_alive(pid_busy)
+
+    # In-flight task must settle cleanly (not hang).
+    with pytest.raises((WorkerFailedError, asyncio.CancelledError)):
+        await asyncio.wait_for(busy_task, timeout=1.0)
