@@ -369,12 +369,15 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                 )
                 await slot.process.stdin.drain()
             except (BrokenPipeError, ConnectionResetError):
+                will_retry = from_idle and allow_dead_idle_retry
+                if not will_retry:
+                    keep = True
                 await self._discard_slot(slot, clean=False)
-                if from_idle and allow_dead_idle_retry:
+                if will_retry:
                     raise _DeadIdleWorkerError() from None
-                keep = True
                 raise WorkerFailedError("worker stdin closed unexpectedly") from None
             except asyncio.CancelledError:
+                keep = True
                 await self._discard_slot(slot, clean=False)
                 raise
 
@@ -383,8 +386,8 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                     slot.process.stdout.readline(), timeout=self._run_timeout
                 )
             except asyncio.TimeoutError:
-                await self._discard_slot(slot, clean=False)
                 keep = True
+                await self._discard_slot(slot, clean=False)
                 log.warning(
                     "analysis worker timed out after %ss; log tail:\n%s",
                     self._run_timeout,
@@ -392,12 +395,13 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                 )
                 raise WorkerTimeoutError(f"exceeded {self._run_timeout}s") from None
             except asyncio.CancelledError:
+                keep = True
                 await self._discard_slot(slot, clean=False)
                 raise
 
             if not line:
-                await self._discard_slot(slot, clean=False)
                 keep = True
+                await self._discard_slot(slot, clean=False)
                 rc = slot.process.returncode
                 log.warning(
                     "analysis worker exited without response (exit %s); log tail:\n%s",
@@ -409,8 +413,8 @@ class WarmWorkerPool(BaseSubprocessExecutor):
             try:
                 payload = json.loads(line)
             except json.JSONDecodeError:
-                await self._discard_slot(slot, clean=False)
                 keep = True
+                await self._discard_slot(slot, clean=False)
                 log.warning(
                     "analysis worker produced malformed stdout; log tail:\n%s",
                     self._tail(slot.log_path),
@@ -418,8 +422,8 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                 raise WorkerFailedError("malformed response overhead") from None
 
             if not payload.get("ok"):
-                await self._discard_slot(slot, clean=False)
                 keep = True
+                await self._discard_slot(slot, clean=False)
                 rc = payload.get("rc", "unknown")
                 log.warning(
                     "analysis worker produced malformed response overhead (exit %s); log tail:\n%s",

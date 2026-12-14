@@ -358,7 +358,9 @@ async def test_timeout_kills_only_timed_out_worker_and_retains_workdir(
 
 
 @pytest.mark.asyncio
-async def test_cancellation_kills_worker_and_releases_pool_slot(fake_pool_factory):
+async def test_cancellation_kills_worker_and_releases_pool_slot(
+    fake_pool_factory, tmp_path
+):
     pool = await fake_pool_factory(prewarm=False, pool_size=1, run_timeout=5.0)
 
     # Prime worker so we know its PID.
@@ -373,6 +375,16 @@ async def test_cancellation_kills_worker_and_releases_pool_slot(fake_pool_factor
         await in_flight
 
     assert not _pid_alive(pid1)
+
+    # Cancelled call's workdir (with req.json) and worker log must be retained on disk.
+    retained_dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
+    assert len(retained_dirs) == 1
+    assert (retained_dirs[0] / "req.json").exists()
+
+    logs = list(tmp_path.glob("worker-*.log"))
+    assert any(
+        f"WORKER_SLEEP pid={pid1}" in p.read_text(encoding="utf-8") for p in logs
+    )
 
     # Slot must be released so a subsequent call succeeds on a fresh worker.
     res2 = await asyncio.wait_for(pool.run("op", "model-a", {}), timeout=2.0)
