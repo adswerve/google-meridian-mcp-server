@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import os
+import resource
 import sys
 import threading
 import traceback
+from contextlib import nullcontext
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TextIO
 
 from google_meridian_mcp_server.bootstrap import build_provider
-from google_meridian_mcp_server.domain.models import RuntimeConfig
+from google_meridian_mcp_server.domain.models import (
+    RuntimeConfig,
+    deserialize_catalog_entry,
+)
 from google_meridian_mcp_server.domain.optimization import (
     OptimizationRunState,
     RunPhase,
@@ -42,7 +48,11 @@ def build_worker_catalog(cfg: RuntimeConfig) -> ModelCatalog:
     provider = build_provider(cfg)
     discovery = DiscoveryCache(provider)
     materialization = MaterializationCache(provider, cfg.model_cache_root)
-    return ModelCatalog(discovery, materialization)
+    return ModelCatalog(
+        discovery,
+        materialization,
+        max_loaded_models=cfg.worker_max_loaded_models,
+    )
 
 
 def _is_orphaned(original_ppid: int, current_ppid: int) -> bool:
@@ -101,20 +111,22 @@ def _start_parent_death_guard(poll_interval: float = 2.0) -> threading.Thread:
 
 
 def run_analysis(request_path: str, response_path: str, *, catalog: Any) -> int:
-    import json
-    import traceback
-
     from google_meridian_mcp_server.domain.errors import MeridianMcpError
     from google_meridian_mcp_server.execution import analysis_ops
 
     with open(request_path, encoding="utf-8") as f:
         req = json.load(f)
 
+    raw_entry = req.get("catalog_entry")
+    entry = deserialize_catalog_entry(raw_entry) if raw_entry is not None else None
+
     rc = 0
     try:
-        result = analysis_ops.run_operation(
-            catalog, req["operation"], req["model_id"], req["params"]
-        )
+        ctx = catalog.scoped_entry(entry) if entry is not None else nullcontext()
+        with ctx:
+            result = analysis_ops.run_operation(
+                catalog, req["operation"], req["model_id"], req["params"]
+            )
         payload: dict[str, Any] = {"ok": True, "result": result}
     except MeridianMcpError as err:
         payload = {"ok": False, "error": err.to_payload()}  # normal outcome -> rc 0
@@ -160,6 +172,74 @@ def run_analysis(request_path: str, response_path: str, *, catalog: Any) -> int:
         rc = 1
     os.replace(tmp, response_path)
     return rc
+
+
+def _current_rss_mib() -> int:
+    """Return current process resident set size in MiB."""
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as f:
+            pages = int(f.read().split()[1])
+        return (pages * os.sysconf("SC_PAGE_SIZE")) // (1024 * 1024)
+    except (FileNotFoundError, OSError, ValueError, IndexError):
+        maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+        return maxrss // divisor
+
+
+def _redirect_stdio_to_log(log_path: str) -> TextIO:
+    """Detach FD 1 as the JSON protocol channel and redirect stdio to log_path."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    proto_fd = os.dup(1)
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+
+    parent_dir = os.path.dirname(log_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+    os.dup2(log_file.fileno(), 1)
+    os.dup2(log_file.fileno(), 2)
+    sys.stdout = log_file
+    sys.stderr = log_file
+    return proto_out
+
+
+def run_analysis_loop(
+    stdin: TextIO,
+    proto_out: TextIO,
+    *,
+    catalog: Any,
+    preimport_meridian: bool = True,
+) -> int:
+    """Serve analysis requests over a 1-line JSON control pipe until EOF."""
+    if preimport_meridian:
+        import meridian.schema.serde.meridian_serde  # noqa: F401
+
+        from google_meridian_mcp_server.execution import analysis_ops  # noqa: F401
+
+    boot = {
+        "ready": True,
+        "pid": os.getpid(),
+        "rss_mib": _current_rss_mib(),
+    }
+    proto_out.write(json.dumps(boot, separators=(",", ":")) + "\n")
+    proto_out.flush()
+
+    for raw_line in stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        rc = run_analysis(msg["req"], msg["resp"], catalog=catalog)
+        reply = {
+            "ok": True,
+            "rc": rc,
+            "rss_mib": _current_rss_mib(),
+            "models": catalog.loaded_model_ids(),
+        }
+        proto_out.write(json.dumps(reply, separators=(",", ":")) + "\n")
+        proto_out.flush()
+    return 0
 
 
 def _headline(result: dict[str, Any]) -> str:
@@ -282,6 +362,21 @@ def run_worker(
 
 def main(argv: list[str] | None = None) -> int:
     argv = argv or sys.argv
+    if argv[1:2] == ["analysis-pool"]:
+        _start_parent_death_guard()
+        os.environ["MERIDIAN_BACKEND"] = MERIDIAN_BACKEND  # before any meridian import
+        os.environ["MERIDIAN_ENABLE_JAX_X64"] = "true"
+        proto_out = _redirect_stdio_to_log(argv[2])
+        from google_meridian_mcp_server.config import load_config
+
+        cfg = load_config()
+        return run_analysis_loop(
+            sys.stdin,
+            proto_out,
+            catalog=build_worker_catalog(cfg),
+            preimport_meridian=True,
+        )
+
     if argv[1:2] == ["analysis"]:
         _start_parent_death_guard()
         os.environ["MERIDIAN_BACKEND"] = MERIDIAN_BACKEND  # before any meridian import

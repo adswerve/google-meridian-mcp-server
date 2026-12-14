@@ -197,3 +197,56 @@ class ModelCatalogEntry:
     metadata: dict[str, Any] = field(default_factory=dict)
     mediators: tuple[MediatorFile, ...] = ()
     model_version: str | None = None
+
+
+def serialize_catalog_entry(entry: ModelCatalogEntry) -> dict[str, Any]:
+    """Serialize a ModelCatalogEntry into a JSON-safe stdlib dictionary."""
+    return {
+        "model_id": entry.model_id,
+        "display_name": entry.display_name,
+        "source_backend": entry.source_backend,
+        "source_path": entry.source_path,
+        "model_format": entry.model_format,
+        "last_modified": (
+            entry.last_modified.isoformat() if entry.last_modified is not None else None
+        ),
+        "etag_or_fingerprint": entry.etag_or_fingerprint,
+        "status": entry.status,
+        "metadata": dict(entry.metadata),
+        "mediators": [
+            {
+                "name": m.name,
+                "source_path": m.source_path,
+                "etag_or_fingerprint": m.etag_or_fingerprint,
+            }
+            for m in entry.mediators
+        ],
+        "model_version": entry.model_version,
+    }
+
+
+def deserialize_catalog_entry(raw: dict[str, Any]) -> ModelCatalogEntry:
+    """Reconstruct a ModelCatalogEntry from a serialized dictionary."""
+    raw_lm = raw.get("last_modified")
+    last_modified = datetime.fromisoformat(raw_lm) if raw_lm is not None else None
+    mediators = tuple(
+        MediatorFile(
+            name=m["name"],
+            source_path=m["source_path"],
+            etag_or_fingerprint=m.get("etag_or_fingerprint"),
+        )
+        for m in raw.get("mediators", ())
+    )
+    return ModelCatalogEntry(
+        model_id=raw["model_id"],
+        display_name=raw["display_name"],
+        source_backend=raw["source_backend"],
+        source_path=raw["source_path"],
+        model_format=raw["model_format"],
+        last_modified=last_modified,
+        etag_or_fingerprint=raw.get("etag_or_fingerprint"),
+        status=raw.get("status", ModelStatus.READY.value),
+        metadata=dict(raw.get("metadata") or {}),
+        mediators=mediators,
+        model_version=raw.get("model_version"),
+    )
