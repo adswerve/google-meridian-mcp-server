@@ -102,7 +102,7 @@ class ModelCatalog:
         if len(self._cache) < self._max_loaded_models:
             return
         while len(self._cache) >= self._max_loaded_models:
-            evicted_id, _ = self._cache.popitem(last=False)
+            evicted_id = self._cache.popitem(last=False)[0]
             log.info("Evicted model '%s' from in-memory LRU cache", evicted_id)
         gc.collect()
 
