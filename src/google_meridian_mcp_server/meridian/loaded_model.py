@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from google_meridian_mcp_server.domain.errors import InvalidFullFunnelModelError
 from google_meridian_mcp_server.meridian.metadata import ModelMetadataInspector
+from google_meridian_mcp_server.meridian.summary_engine import PosteriorSummaryEngine
 
 if TYPE_CHECKING:
     from google_meridian_mcp_server.meridian.analyzer_facade import AnalyzerFacade
@@ -119,6 +120,7 @@ class LoadedModel:
         self.fingerprint = fingerprint
         self.analyzers = AnalyzerSet(mmm, self.mediators)
         self.metadata = ModelMetadataInspector(mmm, self.mediators)
+        self.summaries = PosteriorSummaryEngine(mmm, self.analyzers, self.metadata)
         self._facade: AnalyzerFacade | None = None
         self._optimizer: OptimizerFacade | None = None
 
