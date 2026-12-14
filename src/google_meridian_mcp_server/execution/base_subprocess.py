@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import logging
 import os
 import signal
 import sys
-from typing import IO
+from pathlib import Path
+from typing import IO, Any
+
+from google_meridian_mcp_server.domain.errors import (
+    MeridianMcpError,
+    WorkerFailedError,
+)
+
+log = logging.getLogger(__name__)
+
+DEFAULT_WORKDIR_ROOT = "/tmp/mmm-analysis"
+_LOG_TAIL = 4096
 
 WORKER_MODULE = "google_meridian_mcp_server.execution.worker"
 DEFAULT_WORKER_ARGV_PREFIX = [sys.executable, "-m", WORKER_MODULE]
@@ -72,3 +85,44 @@ class BaseSubprocessExecutor:
     def kill_group(pid: int) -> None:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(os.getpgid(pid), signal.SIGKILL)
+
+    @staticmethod
+    def tail_log(logp: str | Path) -> str:
+        # Seek from the end instead of reading the whole file: on the failure
+        # path this is meant to help diagnose, a multi-GB TF log must never be
+        # fully loaded into memory just to report the last few KB of it.
+        with contextlib.suppress(Exception):
+            with open(logp, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(-min(_LOG_TAIL, size), os.SEEK_END)
+                return f.read().decode("utf-8", "replace")
+        return ""
+
+    @staticmethod
+    def decode_response(rc: int, resp: Path, logp: str | Path) -> dict[str, Any]:
+        if not resp.exists():
+            log.warning(
+                "analysis worker produced no response (exit %s); log tail:\n%s",
+                rc,
+                BaseSubprocessExecutor.tail_log(logp),
+            )
+            raise WorkerFailedError(f"no response (exit {rc})")
+        try:
+            payload = json.loads(resp.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            log.warning(
+                "analysis worker produced bad response (exit %s); log tail:\n%s",
+                rc,
+                BaseSubprocessExecutor.tail_log(logp),
+            )
+            raise WorkerFailedError(f"bad response (exit {rc})") from None
+        if payload.get("ok"):
+            return payload["result"]
+        if "error" in payload:
+            raise MeridianMcpError.from_payload(payload["error"])
+        log.warning(
+            "analysis worker produced malformed response (exit %s); log tail:\n%s",
+            rc,
+            BaseSubprocessExecutor.tail_log(logp),
+        )
+        raise WorkerFailedError(f"malformed response (exit {rc})")

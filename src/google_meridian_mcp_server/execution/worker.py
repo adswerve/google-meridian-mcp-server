@@ -362,13 +362,18 @@ def run_worker(
 
 def main(argv: list[str] | None = None) -> int:
     argv = argv or sys.argv
-    if argv[1:2] == ["analysis-pool"]:
-        _start_parent_death_guard()
-        os.environ["MERIDIAN_BACKEND"] = MERIDIAN_BACKEND  # before any meridian import
-        os.environ["MERIDIAN_ENABLE_JAX_X64"] = "true"
-        proto_out = _redirect_stdio_to_log(argv[2])
-        from google_meridian_mcp_server.config import load_config
+    _start_parent_death_guard()
+    # Set before any meridian import (build_worker_catalog / preimport_meridian).
+    os.environ["MERIDIAN_BACKEND"] = MERIDIAN_BACKEND
+    os.environ["MERIDIAN_ENABLE_JAX_X64"] = "true"
 
+    from google_meridian_mcp_server.config import load_config
+
+    mode = argv[1:2]
+    if mode == ["analysis-pool"]:
+        # Redirect stdio BEFORE load_config / build_worker_catalog so startup
+        # logs never pollute the FD 1 JSON protocol channel.
+        proto_out = _redirect_stdio_to_log(argv[2])
         cfg = load_config()
         return run_analysis_loop(
             sys.stdin,
@@ -377,12 +382,7 @@ def main(argv: list[str] | None = None) -> int:
             preimport_meridian=True,
         )
 
-    if argv[1:2] == ["analysis"]:
-        _start_parent_death_guard()
-        os.environ["MERIDIAN_BACKEND"] = MERIDIAN_BACKEND  # before any meridian import
-        os.environ["MERIDIAN_ENABLE_JAX_X64"] = "true"
-        from google_meridian_mcp_server.config import load_config
-
+    if mode == ["analysis"]:
         cfg = load_config()
         return run_analysis(
             argv[2],
@@ -390,14 +390,8 @@ def main(argv: list[str] | None = None) -> int:
             catalog=build_worker_catalog(cfg),
         )
 
-    _start_parent_death_guard()
     run_id = os.environ["OPTIMIZATION_RUN_ID"]
-    # Set before importing meridian (build_worker_catalog does).
-    os.environ["MERIDIAN_BACKEND"] = MERIDIAN_BACKEND
-    os.environ["MERIDIAN_ENABLE_JAX_X64"] = "true"
-
     from google_meridian_mcp_server.bootstrap import build_registry
-    from google_meridian_mcp_server.config import load_config
 
     cfg = load_config()
     return run_worker(

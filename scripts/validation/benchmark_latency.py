@@ -222,27 +222,9 @@ def build_burst_calls(
     offset: int = 100,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Build Phase 3 concurrent uncached calls with distinct date windows."""
-    time_values = _overview_time_values(overview)
-    summary_type = _channel_summary_output_type(overview)
-    templates: list[tuple[str, str]] = [
-        ("get_channel_summary", summary_type),
-        ("get_contribution", "contribution_metrics"),
-        ("get_response_curves", "response_curve_summary"),
-    ]
-    calls: list[tuple[str, dict[str, Any]]] = []
-    for i in range(burst):
-        tool, output_type = templates[i % len(templates)]
-        calls.append(
-            (
-                tool,
-                {
-                    "model_id": model_id,
-                    "output_type": output_type,
-                    "filters": build_date_window(time_values, offset + i, seed=seed),
-                },
-            )
-        )
-    return calls
+    return build_sustained_calls(
+        [model_id], {model_id: overview}, count=burst, seed=seed, offset=offset
+    )
 
 
 def build_sustained_calls(

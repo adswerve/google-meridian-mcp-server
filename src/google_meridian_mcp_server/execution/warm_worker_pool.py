@@ -6,10 +6,10 @@ import asyncio
 import contextlib
 import json
 import logging
-import os
 import shutil
 import tempfile
 import uuid
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,12 +23,13 @@ from google_meridian_mcp_server.domain.models import (
     ModelCatalogEntry,
     serialize_catalog_entry,
 )
-from google_meridian_mcp_server.execution.base_subprocess import BaseSubprocessExecutor
+from google_meridian_mcp_server.execution.base_subprocess import (
+    DEFAULT_WORKDIR_ROOT,
+    BaseSubprocessExecutor,
+)
 
 log = logging.getLogger(__name__)
 
-DEFAULT_WORKDIR_ROOT = "/tmp/mmm-analysis"
-_LOG_TAIL = 4096
 _IDLE_SHUTDOWN_GRACE_SECONDS = 2.0
 
 
@@ -96,7 +97,7 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                     return
                 slot = await self._spawn_slot_locked()
                 if self._closed:
-                    self._schedule_discard(slot, clean=True)
+                    self._track_cleanup(self._discard_slot(slot, clean=True))
                     return
                 self._idle_slots.append(slot)
                 self._cond.notify()
@@ -156,6 +157,11 @@ class WarmWorkerPool(BaseSubprocessExecutor):
         boot_task.add_done_callback(self._boot_tasks.discard)
         return slot
 
+    def _track_cleanup(self, coro: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.ensure_future(coro)
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
+
     def _on_spawn_after_cancel(
         self,
         spawn_task: asyncio.Task[asyncio.subprocess.Process],
@@ -165,9 +171,7 @@ class WarmWorkerPool(BaseSubprocessExecutor):
         proc = None
         if not spawn_task.cancelled() and spawn_task.exception() is None:
             proc = spawn_task.result()
-        task = asyncio.ensure_future(self._deferred_teardown(proc, logp, log_file))
-        self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
+        self._track_cleanup(self._deferred_teardown(proc, logp, log_file))
 
     async def _deferred_teardown(
         self,
@@ -186,15 +190,18 @@ class WarmWorkerPool(BaseSubprocessExecutor):
             if logp is not None:
                 logp.unlink(missing_ok=True)
 
-    def _schedule_discard(self, slot: WorkerSlot, *, clean: bool = False) -> None:
-        task = asyncio.ensure_future(self._discard_slot(slot, clean=clean))
-        self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
-
-    def _schedule_return(self, slot: WorkerSlot) -> None:
-        task = asyncio.ensure_future(self._return_slot(slot))
-        self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
+    async def _kill_and_remove_slot(self, slot: WorkerSlot) -> None:
+        try:
+            self.kill_group(slot.process.pid)
+            with contextlib.suppress(Exception):
+                await slot.process.wait()
+        finally:
+            async with self._cond:
+                if slot in self._slots:
+                    self._slots.remove(slot)
+                if slot in self._idle_slots:
+                    self._idle_slots.remove(slot)
+                self._cond.notify_all()
 
     async def _boot_slot(self, slot: WorkerSlot) -> None:
         try:
@@ -215,22 +222,12 @@ class WarmWorkerPool(BaseSubprocessExecutor):
             if not slot.boot_future.done():
                 slot.boot_future.set_result(None)
         except asyncio.CancelledError:
-            self.kill_group(slot.process.pid)
-            with contextlib.suppress(Exception):
-                await slot.process.wait()
-            async with self._cond:
-                if slot in self._slots:
-                    self._slots.remove(slot)
-                if slot in self._idle_slots:
-                    self._idle_slots.remove(slot)
-                self._cond.notify_all()
+            await self._kill_and_remove_slot(slot)
             if not slot.boot_future.done():
                 slot.boot_future.cancel()
             raise
         except Exception as e:  # noqa: BLE001
-            self.kill_group(slot.process.pid)
-            with contextlib.suppress(Exception):
-                await slot.process.wait()
+            await self._kill_and_remove_slot(slot)
             err: Exception = (
                 WorkerTimeoutError(f"exceeded {self._run_timeout}s during boot")
                 if isinstance(e, asyncio.TimeoutError)
@@ -239,14 +236,8 @@ class WarmWorkerPool(BaseSubprocessExecutor):
             log.warning(
                 "analysis worker failed during boot (%s); log tail:\n%s",
                 err,
-                self._tail(slot.log_path),
+                self.tail_log(slot.log_path),
             )
-            async with self._cond:
-                if slot in self._slots:
-                    self._slots.remove(slot)
-                if slot in self._idle_slots:
-                    self._idle_slots.remove(slot)
-                self._cond.notify_all()
             if not slot.boot_future.done():
                 slot.boot_future.set_exception(err)
             with contextlib.suppress(asyncio.CancelledError):
@@ -285,7 +276,7 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                     await self._cond.wait()
         finally:
             for s in dead_slots:
-                self._schedule_discard(s, clean=False)
+                self._track_cleanup(self._discard_slot(s, clean=False))
 
     async def _await_boot(self, slot: WorkerSlot) -> None:
         try:
@@ -294,9 +285,7 @@ class WarmWorkerPool(BaseSubprocessExecutor):
             if slot.boot_task is not None and not slot.boot_task.done():
                 slot.boot_task.cancel()
             raise
-        except WorkerTimeoutError:
-            raise
-        except WorkerFailedError:
+        except (WorkerTimeoutError, WorkerFailedError):
             raise
         except asyncio.TimeoutError as e:
             raise WorkerTimeoutError(
@@ -376,6 +365,23 @@ class WarmWorkerPool(BaseSubprocessExecutor):
             assert slot.process.stdin is not None
             assert slot.process.stdout is not None
 
+            async def fail_slot(
+                log_msg: str | None = None,
+                *log_args: Any,
+                retain_workdir: bool = True,
+            ) -> None:
+                nonlocal keep, slot_settled
+                if retain_workdir:
+                    keep = True
+                await self._discard_slot(slot, clean=False)
+                slot_settled = True
+                if log_msg is not None:
+                    log.warning(
+                        f"{log_msg}; log tail:\n%s",
+                        *log_args,
+                        self.tail_log(slot.log_path),
+                    )
+
             sent_to_worker = True
             try:
                 slot.process.stdin.write(
@@ -383,82 +389,50 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                     + b"\n"
                 )
                 await slot.process.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                will_retry = from_idle and allow_dead_idle_retry
-                if not will_retry:
-                    keep = True
-                await self._discard_slot(slot, clean=False)
-                slot_settled = True
-                if will_retry:
-                    raise _DeadIdleWorkerError() from None
-                raise WorkerFailedError("worker stdin closed unexpectedly") from None
-            except asyncio.CancelledError:
-                keep = True
-                await self._discard_slot(slot, clean=False)
-                slot_settled = True
-                raise
-
-            try:
                 line = await asyncio.wait_for(
                     slot.process.stdout.readline(), timeout=self._run_timeout
                 )
+            except (BrokenPipeError, ConnectionResetError):
+                will_retry = from_idle and allow_dead_idle_retry
+                await fail_slot(retain_workdir=not will_retry)
+                if will_retry:
+                    raise _DeadIdleWorkerError() from None
+                raise WorkerFailedError("worker stdin closed unexpectedly") from None
             except asyncio.TimeoutError:
-                keep = True
-                await self._discard_slot(slot, clean=False)
-                slot_settled = True
-                log.warning(
-                    "analysis worker timed out after %ss; log tail:\n%s",
-                    self._run_timeout,
-                    self._tail(slot.log_path),
+                await fail_slot(
+                    "analysis worker timed out after %ss", self._run_timeout
                 )
                 raise WorkerTimeoutError(f"exceeded {self._run_timeout}s") from None
             except asyncio.CancelledError:
-                keep = True
-                await self._discard_slot(slot, clean=False)
-                slot_settled = True
+                await fail_slot()
                 raise
 
             if not line:
-                keep = True
-                await self._discard_slot(slot, clean=False)
-                slot_settled = True
-                rc = slot.process.returncode
+                await fail_slot()
                 log.warning(
                     "analysis worker exited without response (exit %s); log tail:\n%s",
-                    rc,
-                    self._tail(slot.log_path),
+                    slot.process.returncode,
+                    self.tail_log(slot.log_path),
                 )
                 raise WorkerFailedError("worker exited without response")
 
             try:
                 payload = json.loads(line)
             except json.JSONDecodeError:
-                keep = True
-                await self._discard_slot(slot, clean=False)
-                slot_settled = True
-                log.warning(
-                    "analysis worker produced malformed stdout; log tail:\n%s",
-                    self._tail(slot.log_path),
-                )
+                await fail_slot("analysis worker produced malformed stdout")
                 raise WorkerFailedError("malformed response overhead") from None
 
             if not payload.get("ok"):
-                keep = True
-                await self._discard_slot(slot, clean=False)
-                slot_settled = True
-                rc = payload.get("rc", "unknown")
-                log.warning(
-                    "analysis worker produced malformed response overhead (exit %s); log tail:\n%s",
-                    rc,
-                    self._tail(slot.log_path),
+                await fail_slot(
+                    "analysis worker produced malformed response overhead (exit %s)",
+                    payload.get("rc", "unknown"),
                 )
                 raise WorkerFailedError("malformed response overhead")
 
             rc = payload.get("rc", 0)
-
             try:
                 try:
-                    result, keep = self._decode(rc, resp, slot.log_path)
+                    return self.decode_response(rc, resp, slot.log_path)
                 except WorkerFailedError:
                     keep = True
                     raise
@@ -466,40 +440,9 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                     if rc != 0:
                         keep = True
                     raise
-
-                slot.calls_served += 1
-                slot.rss_mib = payload.get("rss_mib", 0)
-                slot.loaded_models = set(payload.get("models", []))
-
-                if (
-                    rc != 0
-                    or slot.calls_served >= self._max_calls
-                    or slot.rss_mib >= self._max_rss_mib
-                ):
-                    clean_recycle = rc == 0 and not keep
-                    await self._discard_slot(slot, clean=clean_recycle)
-                else:
-                    await self._return_slot(slot)
+            finally:
+                await self._settle_slot(slot, payload, rc, keep_log_on_discard=keep)
                 slot_settled = True
-
-                return result
-            except Exception:
-                if not slot_settled:
-                    if rc != 0 or keep:
-                        await self._discard_slot(slot, clean=False)
-                    else:
-                        slot.calls_served += 1
-                        slot.rss_mib = payload.get("rss_mib", 0)
-                        slot.loaded_models = set(payload.get("models", []))
-                        if (
-                            slot.calls_served >= self._max_calls
-                            or slot.rss_mib >= self._max_rss_mib
-                        ):
-                            await self._discard_slot(slot, clean=True)
-                        else:
-                            await self._return_slot(slot)
-                    slot_settled = True
-                raise
         finally:
             if not slot_settled:
                 if (
@@ -507,54 +450,37 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                     and slot.process.returncode is None
                     and not self._closed
                 ):
-                    self._schedule_return(slot)
+                    self._track_cleanup(self._return_slot(slot))
                 else:
-                    self._schedule_discard(slot, clean=False)
+                    self._track_cleanup(self._discard_slot(slot, clean=False))
             if not keep and workdir is not None:
                 shutil.rmtree(workdir, ignore_errors=True)
 
-    def _decode(self, rc, resp, logp):
-        if not resp.exists():
-            log.warning(
-                "analysis worker produced no response (exit %s); log tail:\n%s",
-                rc,
-                self._tail(logp),
-            )
-            raise WorkerFailedError(f"no response (exit {rc})")
-        try:
-            payload = json.loads(resp.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            log.warning(
-                "analysis worker produced bad response (exit %s); log tail:\n%s",
-                rc,
-                self._tail(logp),
-            )
-            raise WorkerFailedError(f"bad response (exit {rc})") from None
-        if payload.get("ok"):
-            return payload["result"], False
-        if "error" in payload:
-            raise MeridianMcpError.from_payload(payload["error"])
-        log.warning(
-            "analysis worker produced malformed response (exit %s); log tail:\n%s",
-            rc,
-            self._tail(logp),
-        )
-        raise WorkerFailedError(f"malformed response (exit {rc})")
+    async def _settle_slot(
+        self,
+        slot: WorkerSlot,
+        payload: dict[str, Any],
+        rc: int,
+        *,
+        keep_log_on_discard: bool = False,
+    ) -> None:
+        if rc != 0 or keep_log_on_discard:
+            await self._discard_slot(slot, clean=False)
+            return
+        slot.calls_served += 1
+        slot.rss_mib = payload.get("rss_mib", 0)
+        slot.loaded_models = set(payload.get("models", []))
+        if slot.calls_served >= self._max_calls or slot.rss_mib >= self._max_rss_mib:
+            await self._discard_slot(slot, clean=True)
+        else:
+            await self._return_slot(slot)
 
     async def _discard_slot(self, slot: WorkerSlot, clean: bool = False) -> None:
         try:
             if slot.boot_task is not None and not slot.boot_task.done():
                 slot.boot_task.cancel()
-            self.kill_group(slot.process.pid)
-            with contextlib.suppress(Exception):
-                await slot.process.wait()
+            await self._kill_and_remove_slot(slot)
         finally:
-            async with self._cond:
-                if slot in self._slots:
-                    self._slots.remove(slot)
-                if slot in self._idle_slots:
-                    self._idle_slots.remove(slot)
-                self._cond.notify_all()
             if clean:
                 slot.log_path.unlink(missing_ok=True)
 
@@ -569,6 +495,23 @@ class WarmWorkerPool(BaseSubprocessExecutor):
         if should_discard:
             await self._discard_slot(slot, clean=True)
 
+    @staticmethod
+    async def _cancel_tasks(tasks: set[asyncio.Task[Any]]) -> None:
+        for t in list(tasks):
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*list(tasks), return_exceptions=True)
+
+    async def _kill_and_reap(self, slots: list[WorkerSlot]) -> None:
+        for slot in slots:
+            self.kill_group(slot.process.pid)
+        if slots:
+            await asyncio.gather(
+                *(s.process.wait() for s in slots),
+                return_exceptions=True,
+            )
+
     async def shutdown(self) -> None:
         self._closed = True
 
@@ -582,18 +525,10 @@ class WarmWorkerPool(BaseSubprocessExecutor):
 
         # 2. Cancel any pending spawns outside _cond to avoid deadlocking with
         #    a caller that holds _cond while awaiting a shielded spawn.
-        for t in list(self._pending_spawns):
-            if not t.done():
-                t.cancel()
-        if self._pending_spawns:
-            await asyncio.gather(*list(self._pending_spawns), return_exceptions=True)
+        await self._cancel_tasks(self._pending_spawns)
 
         # 3. Cancel any in-flight boot tasks.
-        for t in list(self._boot_tasks):
-            if not t.done():
-                t.cancel()
-        if self._boot_tasks:
-            await asyncio.gather(*list(self._boot_tasks), return_exceptions=True)
+        await self._cancel_tasks(self._boot_tasks)
 
         # 4. Snapshot and clear active/idle slots and wake condition waiters.
         async with self._cond:
@@ -619,24 +554,13 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                 )
 
         # 6. Force-kill and reap any remaining workers (busy or slow-to-exit idle).
-        remaining = [s for s in all_slots if s.process.returncode is None]
-        for slot in remaining:
-            self.kill_group(slot.process.pid)
-        if remaining:
-            await asyncio.gather(
-                *(s.process.wait() for s in remaining),
-                return_exceptions=True,
-            )
+        await self._kill_and_reap(
+            [s for s in all_slots if s.process.returncode is None]
+        )
 
         # 7. Drain pending spawns and deferred cleanup tasks until empty.
         for _ in range(100):
-            for t in list(self._pending_spawns):
-                if not t.done():
-                    t.cancel()
-            if self._pending_spawns:
-                await asyncio.gather(
-                    *list(self._pending_spawns), return_exceptions=True
-                )
+            await self._cancel_tasks(self._pending_spawns)
             if self._cleanup_tasks:
                 await asyncio.gather(*list(self._cleanup_tasks), return_exceptions=True)
             await asyncio.sleep(0)
@@ -656,19 +580,4 @@ class WarmWorkerPool(BaseSubprocessExecutor):
             self._slots.clear()
             self._idle_slots.clear()
             self._cond.notify_all()
-        for slot in stragglers:
-            self.kill_group(slot.process.pid)
-        if stragglers:
-            await asyncio.gather(
-                *(s.process.wait() for s in stragglers),
-                return_exceptions=True,
-            )
-
-    @staticmethod
-    def _tail(logp) -> str:
-        with contextlib.suppress(Exception):
-            with open(logp, "rb") as f:
-                size = f.seek(0, os.SEEK_END)
-                f.seek(-min(_LOG_TAIL, size), os.SEEK_END)
-                return f.read().decode("utf-8", "replace")
-        return ""
+        await self._kill_and_reap(stragglers)

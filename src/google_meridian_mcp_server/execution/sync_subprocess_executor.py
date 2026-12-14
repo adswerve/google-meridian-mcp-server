@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import os
 import shutil
 import tempfile
 import time
@@ -17,11 +16,13 @@ from google_meridian_mcp_server.domain.errors import (
     WorkerFailedError,
     WorkerTimeoutError,
 )
-from google_meridian_mcp_server.execution.base_subprocess import BaseSubprocessExecutor
+from google_meridian_mcp_server.execution.base_subprocess import (
+    DEFAULT_WORKDIR_ROOT as DEFAULT_WORKDIR_ROOT,
+)
+from google_meridian_mcp_server.execution.base_subprocess import (
+    BaseSubprocessExecutor,
+)
 
-_LOG_TAIL = 4096
-
-DEFAULT_WORKDIR_ROOT = "/tmp/mmm-analysis"
 # F10b: retained analysis workdirs (timeout / spawn failure / non-domain rc!=0)
 # and optimization worker log files accumulate unboundedly; the startup sweep
 # bounds their age at 7 days. Was ANALYSIS_WORKDIR_TTL_SECONDS.
@@ -154,7 +155,7 @@ class SyncSubprocessExecutor(BaseSubprocessExecutor):
                 log.warning(
                     "analysis worker timed out after %ss; log tail:\n%s",
                     self._run_timeout,
-                    self._tail(logp),
+                    self.tail_log(logp),
                 )
                 raise WorkerTimeoutError(f"exceeded {self._run_timeout}s") from None
             except asyncio.CancelledError:
@@ -163,7 +164,7 @@ class SyncSubprocessExecutor(BaseSubprocessExecutor):
                     await proc.wait()
                 raise
             try:
-                result, keep = self._decode(rc, resp, logp)
+                result = self.decode_response(rc, resp, logp)
             except WorkerFailedError:
                 keep = True  # infra failure: retain workdir for postmortem
                 raise
@@ -187,37 +188,6 @@ class SyncSubprocessExecutor(BaseSubprocessExecutor):
                 # (translated to WorkerFailedError above) -- nothing to remove.
                 if not keep and workdir is not None:
                     shutil.rmtree(workdir, ignore_errors=True)
-
-    def _decode(self, rc, resp, logp):
-        # returns (result, keep_workdir). keep=True only on infra failure.
-        if not resp.exists():
-            log.warning(
-                "analysis worker produced no response (exit %s); log tail:\n%s",
-                rc,
-                self._tail(logp),
-            )
-            raise WorkerFailedError(f"no response (exit {rc})")
-        try:
-            payload = json.loads(resp.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            log.warning(
-                "analysis worker produced bad response (exit %s); log tail:\n%s",
-                rc,
-                self._tail(logp),
-            )
-            raise WorkerFailedError(f"bad response (exit {rc})") from None
-        if payload.get("ok"):
-            return payload["result"], False
-        if "error" in payload:
-            raise MeridianMcpError.from_payload(
-                payload["error"]
-            )  # domain error: keep=False (workdir removed)
-        log.warning(
-            "analysis worker produced malformed response (exit %s); log tail:\n%s",
-            rc,
-            self._tail(logp),
-        )
-        raise WorkerFailedError(f"malformed response (exit {rc})")
 
     def _on_spawn_after_cancel(self, spawn_task, workdir, log_file) -> None:
         """Sync done-callback for a shielded spawn whose caller was cancelled.
@@ -243,18 +213,6 @@ class SyncSubprocessExecutor(BaseSubprocessExecutor):
         finally:
             log_file.close()
             shutil.rmtree(workdir, ignore_errors=True)
-
-    @staticmethod
-    def _tail(logp) -> str:
-        # Seek from the end instead of reading the whole file: on the failure
-        # path this is meant to help diagnose, a multi-GB TF log must never be
-        # fully loaded into memory just to report the last few KB of it.
-        with contextlib.suppress(Exception):
-            with open(logp, "rb") as f:
-                size = f.seek(0, os.SEEK_END)
-                f.seek(-min(_LOG_TAIL, size), os.SEEK_END)
-                return f.read().decode("utf-8", "replace")
-        return ""
 
     async def shutdown(self) -> None:
         # F11: if shutdown() runs while a shielded spawn is still unresolved
