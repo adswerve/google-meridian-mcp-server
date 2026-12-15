@@ -12,7 +12,7 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "fastmcp>=4,<5",
-    "google-meridian[schema,geox]>=2.1,<2.2",
+    "google-meridian[schema,geox]>=2.2.2,<2.3",
     "google-cloud-storage>=3.12,<4",
     "google-cloud-run>=0.16.1,<1",
     "orjson>=3.10,<4",

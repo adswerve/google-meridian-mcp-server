@@ -42,6 +42,7 @@ class _PosteriorCube:
     baseline: np.ndarray | None = None
     delta_mroi_paid: np.ndarray | None = None
     inc_kpi_paid: np.ndarray | None = None
+    delta_mroi_kpi_paid: np.ndarray | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -314,6 +315,34 @@ class PosteriorSummaryEngine:
                 cube.inc_kpi_paid = self._normalize_draws(raw, expected_ndim=5)
         return cube.inc_kpi_paid
 
+    def _get_delta_mroi_kpi_paid(self, cube: _PosteriorCube) -> np.ndarray:
+        if cube.delta_mroi_kpi_paid is None:
+            needs_separate_kpi = (
+                not cube.use_kpi
+                and self._kpi_type() != "revenue"
+                and self._metadata.has_revenue_per_kpi()
+            )
+            if not needs_separate_kpi:
+                cube.delta_mroi_kpi_paid = self._get_delta_mroi_paid(cube)
+            elif True in self._cubes and self._cubes[True].delta_mroi_paid is not None:
+                cube.delta_mroi_kpi_paid = self._cubes[True].delta_mroi_paid
+            else:
+                with self._suppress_national_geo_warnings():
+                    raw = self._analyzers.primary.incremental_outcome(
+                        use_posterior=True,
+                        use_kpi=True,
+                        scaling_factor0=1.0,
+                        scaling_factor1=1.0 + _MROI_INCREMENTAL_INCREASE,
+                        by_reach=True,
+                        include_non_paid_channels=False,
+                        selected_geos=None,
+                        selected_times=None,
+                        aggregate_geos=False,
+                        aggregate_times=False,
+                    )
+                cube.delta_mroi_kpi_paid = self._normalize_draws(raw, expected_ndim=5)
+        return cube.delta_mroi_kpi_paid
+
     def _get_spend_grid(self) -> np.ndarray:
         if self._spend_grid is None:
             input_data = self._mmm.input_data
@@ -498,6 +527,7 @@ class PosteriorSummaryEngine:
         confidence_level: float = 0.9,
         include_mroi: bool = True,
         include_cpik: bool = True,
+        include_mcpik: bool = True,
     ) -> xr.Dataset:
         """Posterior paid summary metrics matching ``Analyzer.summary_metrics``."""
         geo_idx, time_idx, selected_geos, selected_times, time_labels = (
@@ -652,6 +682,26 @@ class PosteriorSummaryEngine:
                         include_median=True,
                     )
                 data_vars["cpik"] = (stat_dims, cpik_stats)
+
+            if include_mcpik:
+                delta_mcpik = self._slice_grid(
+                    self._get_delta_mroi_kpi_paid(cube),
+                    geo_idx,
+                    time_idx,
+                    geo_axis=2,
+                    aggregate_geos=True,
+                    aggregate_times=True,
+                )
+                delta_kpi_with_total = _append_all_channels(delta_mcpik)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    mcpik_stats = _stats(
+                        (spend_with_total * _MROI_INCREMENTAL_INCREASE)
+                        / delta_kpi_with_total,
+                        confidence_level=confidence_level,
+                        include_median=True,
+                    )
+                mcpik_stats[..., -1, :] = np.nan
+                data_vars["mcpik"] = (stat_dims, mcpik_stats)
 
         return xr.Dataset(
             data_vars=data_vars, coords=coords, attrs={"use_kpi": use_kpi}
@@ -908,6 +958,7 @@ class PosteriorSummaryEngine:
             confidence_level=confidence_level,
             include_mroi=True,
             include_cpik=True,
+            include_mcpik=True,
         )
         if self._metadata.is_full_funnel:
             ds = self.with_paid_split(ds, filters, include_roi="roi" in ds.data_vars)
@@ -934,6 +985,7 @@ class PosteriorSummaryEngine:
             confidence_level=confidence_level,
             include_mroi=False,
             include_cpik=False,
+            include_mcpik=False,
         )
         if "roi" not in ds.data_vars:
             return pd.DataFrame()
@@ -957,6 +1009,7 @@ class PosteriorSummaryEngine:
             confidence_level=confidence_level,
             include_mroi=False,
             include_cpik=True,
+            include_mcpik=False,
         )
         if "cpik" not in ds.data_vars:
             return pd.DataFrame()
@@ -974,6 +1027,7 @@ class PosteriorSummaryEngine:
             confidence_level=confidence_level,
             include_mroi=True,
             include_cpik=False,
+            include_mcpik=False,
         )
         if "mroi" not in ds.data_vars:
             return pd.DataFrame()
@@ -991,6 +1045,7 @@ class PosteriorSummaryEngine:
             confidence_level=confidence_level,
             include_mroi=True,
             include_cpik=False,
+            include_mcpik=False,
         )
         if "mroi" not in ds.data_vars:
             return pd.DataFrame()

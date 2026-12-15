@@ -505,11 +505,13 @@ def test_all_channels_summed_per_draw_before_quantiles_and_masks_mroi_effectiven
         ds["pct_of_contribution"].sel(channel="ch0", metric="ci_lo")
     ) != pytest.approx(float(np.quantile(wrong_pct_draws, (1 - cl) / 2, axis=(0, 1))))
 
-    # effectiveness and mroi are NaN for All Channels; cpm, roi, cpik keep All Channels.
+    # effectiveness, mroi, and mcpik are NaN for All Channels; cpm, roi, cpik keep All Channels.
     assert np.isnan(ds["effectiveness"].sel(channel=ALL_CHANNELS).values).all()
     assert np.isnan(ds["mroi"].sel(channel=ALL_CHANNELS).values).all()
+    assert np.isnan(ds["mcpik"].sel(channel=ALL_CHANNELS).values).all()
     assert np.isfinite(ds["effectiveness"].sel(channel="ch0").values).all()
     assert np.isfinite(ds["mroi"].sel(channel="ch0").values).all()
+    assert np.isfinite(ds["mcpik"].sel(channel="ch0").values).all()
 
     total_spend = float(np.asarray(mmm.input_data.media_spend).sum())
     total_imp = float(np.asarray(mmm.input_data.media)[:, -len(TIMES) :, :].sum())
@@ -523,10 +525,10 @@ def test_all_channels_summed_per_draw_before_quantiles_and_masks_mroi_effectiven
         total_spend / expected_all_total
     )
 
-    # aggregate_times=False omits roi, mroi, effectiveness, cpik and returns empty metric DFs.
+    # aggregate_times=False omits roi, mroi, effectiveness, cpik, mcpik and returns empty metric DFs.
     by_time = AnalysisFilters(aggregate_times=False)
     ds_t = engine.paid_summary_metrics(by_time)
-    for omitted in ("roi", "mroi", "effectiveness", "cpik"):
+    for omitted in ("roi", "mroi", "effectiveness", "cpik", "mcpik"):
         assert omitted not in ds_t.data_vars
     all_t = engine.all_summary_metrics(by_time)
     assert "effectiveness" not in all_t.data_vars
@@ -563,6 +565,7 @@ def test_non_revenue_varying_rpk_uses_kpi_tensor_for_cpik() -> None:
     )
     roi_df = engine.roi_df(flt)
     cpik_df = engine.cpik_df(flt)
+    paid_df = engine.paid_summary_df(flt)
 
     geo_idx = [0, 2]
     time_idx = [1, 2, 3, 4]
@@ -580,6 +583,14 @@ def test_non_revenue_varying_rpk_uses_kpi_tensor_for_cpik() -> None:
         [inc_kpi_s, inc_kpi_s.sum(axis=-1, keepdims=True)], axis=-1
     )
 
+    delta_kpi_s = np.take(np.take(delta_mroi, geo_idx, axis=2), time_idx, axis=3).sum(
+        axis=(2, 3)
+    )
+    delta_rev = delta_mroi * rpk[None, None, :, :, None]
+    delta_rev_s = np.take(np.take(delta_rev, geo_idx, axis=2), time_idx, axis=3).sum(
+        axis=(2, 3)
+    )
+
     inc_rev = inc_all[..., :2] * rpk[None, None, :, :, None]
     inc_rev_s = np.take(np.take(inc_rev, geo_idx, axis=2), time_idx, axis=3).sum(
         axis=(2, 3)
@@ -591,6 +602,8 @@ def test_non_revenue_varying_rpk_uses_kpi_tensor_for_cpik() -> None:
     expected_roi_mean = np.mean(inc_rev_tot / spend_with_tot, axis=(0, 1))
     expected_cpik_mean = np.mean(spend_with_tot / inc_kpi_tot, axis=(0, 1))
     wrong_cpik_rev_mean = np.mean(spend_with_tot / inc_rev_tot, axis=(0, 1))
+    expected_mcpik_mean = np.mean((spend_s * 0.01) / delta_kpi_s, axis=(0, 1))
+    wrong_mcpik_rev_mean = np.mean((spend_s * 0.01) / delta_rev_s, axis=(0, 1))
 
     for i, ch in enumerate(["ch0", "ch1", ALL_CHANNELS]):
         got_roi = float(
@@ -606,6 +619,16 @@ def test_non_revenue_varying_rpk_uses_kpi_tensor_for_cpik() -> None:
         assert got_roi == pytest.approx(float(expected_roi_mean[i]))
         assert got_cpik == pytest.approx(float(expected_cpik_mean[i]))
         assert got_cpik != pytest.approx(float(wrong_cpik_rev_mean[i]))
+        got_mcpik = float(
+            paid_df[(paid_df["channel"] == ch) & (paid_df["metric"] == "mean")][
+                "mcpik"
+            ].iloc[0]
+        )
+        if ch == ALL_CHANNELS:
+            assert np.isnan(got_mcpik)
+        else:
+            assert got_mcpik == pytest.approx(float(expected_mcpik_mean[i]))
+            assert got_mcpik != pytest.approx(float(wrong_mcpik_rev_mean[i]))
 
 
 def test_zero_spend_slice_with_carryover_produces_clean_nonfinite() -> None:
