@@ -65,6 +65,9 @@ def build_executor(
         return AsyncSubprocessExecutor(
             registry,
             max_parallel=cfg.optimization_max_parallel,
+            idle_ttl_seconds=cfg.optimization_worker_idle_ttl_seconds,
+            max_calls=cfg.worker_max_calls,
+            max_rss_mib=cfg.worker_max_rss_mib,
         )
     from google_meridian_mcp_server.execution.cloud_run_executor import (
         CloudRunJobExecutor,

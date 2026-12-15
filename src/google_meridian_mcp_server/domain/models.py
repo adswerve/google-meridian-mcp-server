@@ -79,6 +79,7 @@ class RuntimeConfig(BaseModel):
     # only advances inside pump(), so this is what drains a run queued past
     # optimization_max_parallel on an instance nothing else is calling.
     optimization_poll_interval_seconds: float = 30.0
+    optimization_worker_idle_ttl_seconds: float = 600.0
     cloud_run_project: str | None = None
     cloud_run_region: str | None = None
     cloud_run_job_cpu: str | None = None
@@ -137,6 +138,8 @@ class RuntimeConfig(BaseModel):
             raise ValueError("OPTIMIZATION_MAX_PARALLEL must be positive")
         if self.optimization_poll_interval_seconds <= 0:
             raise ValueError("OPTIMIZATION_POLL_INTERVAL_SECONDS must be positive")
+        if self.optimization_worker_idle_ttl_seconds <= 0:
+            raise ValueError("OPTIMIZATION_WORKER_IDLE_TTL_SECONDS must be positive")
         for value, env_name in (
             (self.analysis_pool_size, "ANALYSIS_POOL_SIZE"),
             (self.worker_max_loaded_models, "WORKER_MAX_LOADED_MODELS"),

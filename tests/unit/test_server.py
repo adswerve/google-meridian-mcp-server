@@ -45,6 +45,7 @@ def _runtime_config(
         optimization_gcs_prefix="optimizations/",
         optimization_max_parallel=2,
         optimization_poll_interval_seconds=poll_interval,
+        optimization_worker_idle_ttl_seconds=600.0,
         optimization_tier="local",
         analysis_worker_timeout=300.0,
         analysis_pool_size=2,
@@ -124,6 +125,29 @@ async def test_lifespan_shuts_down_analysis_runner_on_exit(
         shutdown.assert_not_called()
 
     shutdown.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shuts_down_optimization_executor_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from google_meridian_mcp_server.execution.subprocess_executor import (
+        AsyncSubprocessExecutor,
+    )
+
+    monkeypatch.setattr(server, "load_config", lambda: _runtime_config("local"))
+    monkeypatch.setattr(
+        server, "build_discovery_cache", mock.Mock(return_value=object())
+    )
+    monkeypatch.setattr(server, "ResultCache", mock.Mock(return_value=object()))
+
+    opt_shutdown = mock.Mock()
+    monkeypatch.setattr(AsyncSubprocessExecutor, "shutdown", opt_shutdown, raising=True)
+
+    async with server._lifespan(SimpleNamespace()):
+        opt_shutdown.assert_not_called()
+
+    opt_shutdown.assert_called_once()
 
 
 @pytest.mark.asyncio

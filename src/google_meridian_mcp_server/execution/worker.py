@@ -407,6 +407,63 @@ def run_worker(
         beat.join()
 
 
+class OptimizationWorkerLoop:
+    """Serve optimization runs over a 1-line JSON control pipe until EOF."""
+
+    def __init__(
+        self,
+        catalog: Any,
+        registry: OptimizationRunRegistry,
+        *,
+        preimport_meridian: bool = True,
+    ) -> None:
+        self._catalog = catalog
+        self._registry = registry
+        self._preimport_meridian = preimport_meridian
+
+    def _preimport_modules(self) -> None:
+        for module_name in AnalysisWorkerLoop.PREIMPORT_MODULES:
+            importlib.import_module(module_name)
+
+    def run_forever(self, stdin: TextIO, proto_out: TextIO) -> int:
+        """Serve optimization runs over a 1-line JSON control pipe until EOF."""
+        if self._preimport_meridian:
+            self._preimport_modules()
+
+        boot = {
+            "ready": True,
+            "pid": os.getpid(),
+            "rss_mib": AnalysisWorkerLoop.current_rss_mib(),
+        }
+        proto_out.write(orjson_dumps_bytes(boot).decode("utf-8") + "\n")
+        proto_out.flush()
+
+        for raw_line in stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            msg = orjson_loads_bytes(line.encode("utf-8"))
+            run_id = msg["run_id"]
+            try:
+                rc = run_worker(
+                    run_id,
+                    registry=self._registry,
+                    catalog=self._catalog,
+                )
+            except Exception:  # noqa: BLE001 - worker boundary
+                traceback.print_exc()
+                rc = 1
+            reply = {
+                "ok": True,
+                "rc": rc,
+                "rss_mib": AnalysisWorkerLoop.current_rss_mib(),
+                "models": self._catalog.loaded_model_ids(),
+            }
+            proto_out.write(orjson_dumps_bytes(reply).decode("utf-8") + "\n")
+            proto_out.flush()
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv or sys.argv
     _start_parent_death_guard()
@@ -417,6 +474,19 @@ def main(argv: list[str] | None = None) -> int:
     from google_meridian_mcp_server.config import load_config
 
     mode = argv[1:2]
+    if mode == ["optimization-pool"]:
+        # Redirect stdio BEFORE load_config / build_worker_catalog / build_registry
+        # so startup logs never pollute the FD 1 JSON protocol channel.
+        proto_out = _redirect_stdio_to_log(argv[2])
+        from google_meridian_mcp_server.bootstrap import build_registry
+
+        cfg = load_config()
+        return OptimizationWorkerLoop(
+            build_worker_catalog(cfg),
+            build_registry(cfg),
+            preimport_meridian=True,
+        ).run_forever(sys.stdin, proto_out)
+
     if mode == ["analysis-pool"]:
         # Redirect stdio BEFORE load_config / build_worker_catalog so startup
         # logs never pollute the FD 1 JSON protocol channel.

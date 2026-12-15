@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -136,6 +137,8 @@ async def _lifespan(server: FastMCP):
         }
     finally:
         await stop_queue_poller(queue_poller)
+        if hasattr(optimization_executor, "shutdown"):
+            await asyncio.to_thread(optimization_executor.shutdown)
         await analysis_runner.shutdown()
 
 
