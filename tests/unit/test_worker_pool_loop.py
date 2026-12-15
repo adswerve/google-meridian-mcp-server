@@ -278,9 +278,14 @@ def test_fd_redirection_keeps_stray_stdout_out_of_protocol_channel(
 
 
 def test_current_rss_mib_returns_non_negative_int() -> None:
+    from google_meridian_mcp_server.execution.worker import AnalysisWorkerLoop
+
     rss = _current_rss_mib()
     assert isinstance(rss, int)
     assert rss >= 0
+    loop_rss = AnalysisWorkerLoop.current_rss_mib()
+    assert isinstance(loop_rss, int)
+    assert loop_rss >= 0
 
 
 def test_build_worker_catalog_passes_max_loaded_models(tmp_path: Path) -> None:
@@ -292,3 +297,166 @@ def test_build_worker_catalog_passes_max_loaded_models(tmp_path: Path) -> None:
     )
     catalog = build_worker_catalog(cfg)
     assert catalog._max_loaded_models == 5
+
+
+def test_analysis_worker_loop_writes_orjson_without_sanitize_nan_and_handles_unserializable_f7(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+
+    import numpy as np
+
+    from google_meridian_mcp_server.execution.worker import AnalysisWorkerLoop
+
+    assert not hasattr(analysis_ops_mod, "sanitize_nan")
+
+    catalog = _FakePoolCatalog()
+    loop = AnalysisWorkerLoop(catalog, preimport_meridian=False)
+
+    # 1. NaN, +Inf, -Inf, NumPy scalars/arrays, datetime/date, bytes serialize cleanly.
+    monkeypatch.setattr(
+        analysis_ops_mod,
+        "run_operation",
+        lambda cat, op, model_id, params, *, entry=None: {
+            "nan": float("nan"),
+            "pos_inf": float("inf"),
+            "neg_inf": float("-inf"),
+            "flag": np.bool_(True),
+            "count": np.int64(7),
+            "arr": np.array([1.0, float("nan"), 3.0]),
+            "when": dt.datetime(2026, 1, 1, 12, 0, 0),
+            "day": dt.date(2026, 1, 2),
+            "raw": b"hello",
+        },
+    )
+    req_ok = tmp_path / "req_ok.json"
+    resp_ok = tmp_path / "resp_ok.json"
+    req_ok.write_text(
+        json.dumps({"operation": "get_model_overview", "model_id": "m1", "params": {}}),
+        encoding="utf-8",
+    )
+
+    rc_ok = loop.run_one(str(req_ok), str(resp_ok))
+    assert rc_ok == 0
+    raw_ok = resp_ok.read_text(encoding="utf-8")
+    assert "NaN" not in raw_ok and "Infinity" not in raw_ok
+    parsed_ok = json.loads(raw_ok)
+    assert parsed_ok == {
+        "ok": True,
+        "result": {
+            "nan": None,
+            "pos_inf": None,
+            "neg_inf": None,
+            "flag": True,
+            "count": 7,
+            "arr": [1.0, None, 3.0],
+            "when": "2026-01-01T12:00:00",
+            "day": "2026-01-02",
+            "raw": "hello",
+        },
+    }
+
+    # 2. Unserializable return value writes F7 structured error envelope with "TypeError".
+    monkeypatch.setattr(
+        analysis_ops_mod,
+        "run_operation",
+        lambda cat, op, model_id, params, *, entry=None: {"bad": object()},
+    )
+    req_bad = tmp_path / "req_bad.json"
+    resp_bad = tmp_path / "resp_bad.json"
+    req_bad.write_text(
+        json.dumps({"operation": "get_model_overview", "model_id": "m1", "params": {}}),
+        encoding="utf-8",
+    )
+
+    rc_bad = loop.run_one(str(req_bad), str(resp_bad))
+    assert rc_bad == 1
+    assert json.loads(resp_bad.read_text(encoding="utf-8")) == {
+        "ok": False,
+        "error": {
+            "error_code": "internal_error",
+            "message": "TypeError",
+            "details": {},
+        },
+    }
+
+    # 3. Distinct orjson.JSONEncodeError subclass whose __name__ != "TypeError"
+    #    is still normalized to "message": "TypeError" for F7 wire parity.
+    import google_meridian_mcp_server.execution.worker as worker_mod
+
+    class _FakeJSONEncodeError(TypeError):
+        pass
+
+    _FakeJSONEncodeError.__name__ = "JSONEncodeError"
+    monkeypatch.setattr(worker_mod.orjson, "JSONEncodeError", _FakeJSONEncodeError)
+
+    real_dumps = worker_mod.orjson_dumps_bytes
+    calls = {"n": 0}
+
+    def _fail_first_dumps(payload: Any) -> bytes:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _FakeJSONEncodeError("not serializable")
+        return real_dumps(payload)
+
+    monkeypatch.setattr(worker_mod, "orjson_dumps_bytes", _fail_first_dumps)
+    monkeypatch.setattr(
+        analysis_ops_mod,
+        "run_operation",
+        lambda cat, op, model_id, params, *, entry=None: {"ok": 1},
+    )
+    req_enc = tmp_path / "req_enc.json"
+    resp_enc = tmp_path / "resp_enc.json"
+    req_enc.write_text(
+        json.dumps({"operation": "get_model_overview", "model_id": "m1", "params": {}}),
+        encoding="utf-8",
+    )
+
+    rc_enc = loop.run_one(str(req_enc), str(resp_enc))
+    assert rc_enc == 1
+    assert json.loads(resp_enc.read_text(encoding="utf-8")) == {
+        "ok": False,
+        "error": {
+            "error_code": "internal_error",
+            "message": "TypeError",
+            "details": {},
+        },
+    }
+
+
+def test_analysis_worker_loop_preimports_meridian_analysis_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import google_meridian_mcp_server.execution.worker as worker_mod
+    from google_meridian_mcp_server.execution.worker import AnalysisWorkerLoop
+
+    imported: list[str] = []
+    proto_out = io.StringIO()
+
+    def fake_import(name: str, package: str | None = None) -> Any:
+        # Every pre-import must happen BEFORE {"ready": true} is written.
+        assert proto_out.getvalue() == ""
+        imported.append(name)
+        return object()
+
+    monkeypatch.setattr(worker_mod.importlib, "import_module", fake_import)
+
+    loop = AnalysisWorkerLoop(_FakePoolCatalog(), preimport_meridian=True)
+    rc = loop.run_forever(io.StringIO(""), proto_out)
+    assert rc == 0
+
+    required = {
+        "meridian.schema.serde.meridian_serde",
+        "meridian.analysis.analyzer",
+        "meridian.analysis.visualizer",
+        "meridian.analysis.optimizer",
+        "google_meridian_mcp_server.meridian.full_funnel.analyzer",
+    }
+    assert required.issubset(set(imported))
+
+    boot_lines = [
+        json.loads(line) for line in proto_out.getvalue().splitlines() if line
+    ]
+    assert len(boot_lines) == 1
+    assert boot_lines[0]["ready"] is True
+    assert isinstance(boot_lines[0]["rss_mib"], int)

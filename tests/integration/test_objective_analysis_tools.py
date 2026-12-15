@@ -25,24 +25,21 @@ MODEL = "national-kpi-only"
 
 
 class _Catalog:
-    def __init__(self, facade):
-        self._facade = facade
+    def __init__(self, loaded):
+        self._loaded = loaded
 
-    def get_facade(self, model_id):
-        return self._facade
-
-    def get_interrogator(self, model_id):
-        return self._facade
+    def get_model(self, model_id, *, entry=None):
+        return self._loaded
 
 
 @pytest.fixture(scope="module")
 def catalog():
-    from google_meridian_mcp_server.meridian.analyzer_facade import AnalyzerFacade
+    from google_meridian_mcp_server.meridian.loaded_model import LoadedModel
     from scripts.validation.fixtures import ensure_fixture_model
 
-    facade = AnalyzerFacade(ensure_fixture_model(MODEL))
-    assert not facade.has_revenue_per_kpi()
-    return _Catalog(facade)
+    loaded = LoadedModel(MODEL, ensure_fixture_model(MODEL))
+    assert not loaded.metadata.has_revenue_per_kpi()
+    return _Catalog(loaded)
 
 
 def _calls(channel: str):
@@ -68,7 +65,7 @@ def _run(catalog, tool, params, use_kpi):
 def test_a_revenue_objective_is_refused_by_every_analysis_tool(catalog):
     """Break the source: restore the interrogator's own rule (an explicit value wins) --
     the tools answer KPI figures and this goes red."""
-    channel = catalog._facade.get_data_inputs()["media"][0]
+    channel = catalog._loaded.metadata.get_data_inputs()["media"][0]
     calls = _calls(channel)
     assert calls
     for tool, params in calls:
@@ -78,7 +75,7 @@ def test_a_revenue_objective_is_refused_by_every_analysis_tool(catalog):
 
 
 def test_the_default_objective_answers_the_kpi_and_says_so(catalog):
-    channel = catalog._facade.get_data_inputs()["media"][0]
+    channel = catalog._loaded.metadata.get_data_inputs()["media"][0]
 
     scenario = _run(
         catalog,

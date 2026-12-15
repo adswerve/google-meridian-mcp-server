@@ -1,15 +1,17 @@
-"""Shared optimization worker: runs one optimization and writes it to the registry."""
+"""Worker subprocess entrypoints for analysis loops and optimization runs."""
 
 from __future__ import annotations
 
-import json
+import importlib
 import os
 import resource
 import sys
 import threading
 import traceback
 from datetime import datetime, timezone
-from typing import Any, TextIO
+from typing import Any, ClassVar, TextIO
+
+import orjson
 
 from google_meridian_mcp_server.bootstrap import build_provider
 from google_meridian_mcp_server.domain.models import (
@@ -21,7 +23,11 @@ from google_meridian_mcp_server.domain.optimization import (
     RunPhase,
     RunStatus,
 )
-from google_meridian_mcp_server.execution.base_subprocess import MERIDIAN_BACKEND
+from google_meridian_mcp_server.execution.base_subprocess import (
+    MERIDIAN_BACKEND,
+    orjson_dumps_bytes,
+    orjson_loads_bytes,
+)
 from google_meridian_mcp_server.meridian.catalog import ModelCatalog
 from google_meridian_mcp_server.persistence.cache import (
     DiscoveryCache,
@@ -109,100 +115,165 @@ def _start_parent_death_guard(poll_interval: float = 2.0) -> threading.Thread:
     return thread
 
 
-def run_analysis(request_path: str, response_path: str, *, catalog: Any) -> int:
-    from google_meridian_mcp_server.domain.errors import MeridianMcpError
-    from google_meridian_mcp_server.execution import analysis_ops
+class AnalysisWorkerLoop:
+    """Encapsulates worker-side analysis execution, orjson IPC, and pool loop."""
 
-    with open(request_path, encoding="utf-8") as f:
-        req = json.load(f)
+    PREIMPORT_MODULES: ClassVar[tuple[str, ...]] = (
+        "meridian.schema.serde.meridian_serde",
+        "meridian.analysis.analyzer",
+        "meridian.analysis.visualizer",
+        "meridian.analysis.optimizer",
+        "google_meridian_mcp_server.meridian.full_funnel.analyzer",
+        "google_meridian_mcp_server.execution.analysis_ops",
+    )
 
-    raw_entry = req.get("catalog_entry")
-    entry = deserialize_catalog_entry(raw_entry) if raw_entry is not None else None
+    def __init__(self, catalog: Any, *, preimport_meridian: bool = True) -> None:
+        self._catalog = catalog
+        self._preimport_meridian = preimport_meridian
 
-    rc = 0
-    try:
-        result = analysis_ops.run_operation(
-            catalog,
-            req["operation"],
-            req["model_id"],
-            req["params"],
-            entry=entry,
-        )
-        payload: dict[str, Any] = {"ok": True, "result": result}
-    except MeridianMcpError as err:
-        payload = {"ok": False, "error": err.to_payload()}  # normal outcome -> rc 0
-    except Exception as exc:  # noqa: BLE001 - worker boundary
-        traceback.print_exc()  # child log only
-        payload = {
-            "ok": False,
-            "error": {
-                "error_code": "internal_error",
-                "message": type(exc).__name__,
-                "details": {},
-            },
+    @staticmethod
+    def current_rss_mib() -> int:
+        """Return current process resident set size in MiB."""
+        try:
+            with open("/proc/self/statm", encoding="utf-8") as f:
+                pages = int(f.read().split()[1])
+            return (pages * os.sysconf("SC_PAGE_SIZE")) // (1024 * 1024)
+        except (FileNotFoundError, OSError, ValueError, IndexError):
+            maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+            return int(maxrss // divisor)
+
+    @staticmethod
+    def redirect_stdio_to_log(log_path: str) -> TextIO:
+        """Detach FD 1 as the JSON protocol channel and redirect stdio to log_path."""
+        sys.stdout.flush()
+        sys.stderr.flush()
+        proto_fd = os.dup(1)
+        proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+
+        parent_dir = os.path.dirname(log_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+        os.dup2(log_file.fileno(), 1)
+        os.dup2(log_file.fileno(), 2)
+        sys.stdout = log_file
+        sys.stderr = log_file
+        return proto_out
+
+    def _preimport_modules(self) -> None:
+        for module_name in self.PREIMPORT_MODULES:
+            importlib.import_module(module_name)
+
+    def run_one(self, request_path: str, response_path: str) -> int:
+        from google_meridian_mcp_server.domain.errors import MeridianMcpError
+        from google_meridian_mcp_server.execution import analysis_ops
+
+        with open(request_path, "rb") as f:
+            req = orjson_loads_bytes(f.read())
+
+        raw_entry = req.get("catalog_entry")
+        entry = deserialize_catalog_entry(raw_entry) if raw_entry is not None else None
+
+        rc = 0
+        try:
+            result = analysis_ops.run_operation(
+                self._catalog,
+                req["operation"],
+                req["model_id"],
+                req["params"],
+                entry=entry,
+            )
+            payload: dict[str, Any] = {"ok": True, "result": result}
+        except MeridianMcpError as err:
+            payload = {"ok": False, "error": err.to_payload()}  # normal outcome -> rc 0
+        except Exception as exc:  # noqa: BLE001 - worker boundary
+            traceback.print_exc()  # child log only
+            payload = {
+                "ok": False,
+                "error": {
+                    "error_code": "internal_error",
+                    "message": type(exc).__name__,
+                    "details": {},
+                },
+            }
+            rc = 1
+
+        tmp = response_path + ".tmp"
+        try:
+            body = orjson_dumps_bytes(payload)
+            with open(tmp, "wb") as f:
+                f.write(body)
+        except Exception as exc:  # noqa: BLE001 - serialization must never leave "no response"
+            # orjson_dumps_bytes raised (e.g. an unserializable object type):
+            # fall back to a minimal, ALWAYS-serializable payload so the caller
+            # sees a clean internal_error, not a misleading "worker_failed: no
+            # response". Normalize orjson.JSONEncodeError -> "TypeError" to
+            # preserve F7 wire parity.
+            traceback.print_exc()  # child log only
+            err_name = (
+                "TypeError"
+                if isinstance(exc, orjson.JSONEncodeError)
+                else type(exc).__name__
+            )
+            fallback = {
+                "ok": False,
+                "error": {
+                    "error_code": "internal_error",
+                    "message": err_name,
+                    "details": {},
+                },
+            }
+            with open(tmp, "wb") as f:
+                f.write(orjson_dumps_bytes(fallback))
+            rc = 1
+        os.replace(tmp, response_path)
+        return rc
+
+    def run_forever(self, stdin: TextIO, proto_out: TextIO) -> int:
+        """Serve analysis requests over a 1-line JSON control pipe until EOF."""
+        if self._preimport_meridian:
+            self._preimport_modules()
+
+        boot = {
+            "ready": True,
+            "pid": os.getpid(),
+            "rss_mib": self.current_rss_mib(),
         }
-        rc = 1
+        proto_out.write(orjson_dumps_bytes(boot).decode("utf-8") + "\n")
+        proto_out.flush()
 
-    tmp = response_path + ".tmp"
-    try:
-        payload = analysis_ops.sanitize_nan(
-            payload
-        )  # whole payload, incl. error details
-        body = json.dumps(
-            payload, separators=(",", ":"), allow_nan=False, ensure_ascii=False
-        )
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(body)
-    except Exception as exc:  # noqa: BLE001 - serialization must never leave "no response"
-        # sanitize_nan/json.dump raised (e.g. an object type sanitize_nan
-        # doesn't know about yet): fall back to a minimal, ALWAYS-serializable
-        # payload so the caller sees a clean internal_error, not a misleading
-        # "worker_failed: no response" (which would look like the worker never
-        # ran at all, rather than that it ran and failed to report back).
-        traceback.print_exc()  # child log only
-        fallback = {
-            "ok": False,
-            "error": {
-                "error_code": "internal_error",
-                "message": type(exc).__name__,
-                "details": {},
-            },
-        }
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(fallback, f, allow_nan=False)
-        rc = 1
-    os.replace(tmp, response_path)
-    return rc
+        for raw_line in stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            msg = orjson_loads_bytes(line.encode("utf-8"))
+            rc = self.run_one(msg["req"], msg["resp"])
+            reply = {
+                "ok": True,
+                "rc": rc,
+                "rss_mib": self.current_rss_mib(),
+                "models": self._catalog.loaded_model_ids(),
+            }
+            proto_out.write(orjson_dumps_bytes(reply).decode("utf-8") + "\n")
+            proto_out.flush()
+        return 0
 
 
 def _current_rss_mib() -> int:
     """Return current process resident set size in MiB."""
-    try:
-        with open("/proc/self/statm", encoding="utf-8") as f:
-            pages = int(f.read().split()[1])
-        return (pages * os.sysconf("SC_PAGE_SIZE")) // (1024 * 1024)
-    except (FileNotFoundError, OSError, ValueError, IndexError):
-        maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
-        return maxrss // divisor
+    return AnalysisWorkerLoop.current_rss_mib()
 
 
 def _redirect_stdio_to_log(log_path: str) -> TextIO:
     """Detach FD 1 as the JSON protocol channel and redirect stdio to log_path."""
-    sys.stdout.flush()
-    sys.stderr.flush()
-    proto_fd = os.dup(1)
-    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    return AnalysisWorkerLoop.redirect_stdio_to_log(log_path)
 
-    parent_dir = os.path.dirname(log_path)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    log_file = open(log_path, "a", encoding="utf-8", buffering=1)
-    os.dup2(log_file.fileno(), 1)
-    os.dup2(log_file.fileno(), 2)
-    sys.stdout = log_file
-    sys.stderr = log_file
-    return proto_out
+
+def run_analysis(request_path: str, response_path: str, *, catalog: Any) -> int:
+    return AnalysisWorkerLoop(catalog, preimport_meridian=False).run_one(
+        request_path, response_path
+    )
 
 
 def run_analysis_loop(
@@ -213,34 +284,9 @@ def run_analysis_loop(
     preimport_meridian: bool = True,
 ) -> int:
     """Serve analysis requests over a 1-line JSON control pipe until EOF."""
-    if preimport_meridian:
-        import meridian.schema.serde.meridian_serde  # noqa: F401
-
-        from google_meridian_mcp_server.execution import analysis_ops  # noqa: F401
-
-    boot = {
-        "ready": True,
-        "pid": os.getpid(),
-        "rss_mib": _current_rss_mib(),
-    }
-    proto_out.write(json.dumps(boot, separators=(",", ":")) + "\n")
-    proto_out.flush()
-
-    for raw_line in stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        msg = json.loads(line)
-        rc = run_analysis(msg["req"], msg["resp"], catalog=catalog)
-        reply = {
-            "ok": True,
-            "rc": rc,
-            "rss_mib": _current_rss_mib(),
-            "models": catalog.loaded_model_ids(),
-        }
-        proto_out.write(json.dumps(reply, separators=(",", ":")) + "\n")
-        proto_out.flush()
-    return 0
+    return AnalysisWorkerLoop(
+        catalog, preimport_meridian=preimport_meridian
+    ).run_forever(stdin, proto_out)
 
 
 def _headline(result: dict[str, Any]) -> str:
