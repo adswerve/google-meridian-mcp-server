@@ -129,12 +129,17 @@ async def fake_pool_factory(tmp_path):
 async def test_prewarm_is_non_blocking_and_reused_by_first_call(fake_pool_factory):
     pool = await fake_pool_factory(prewarm=True, pool_size=2)
     pool.start_prewarm()
-    # Wait a bit to ensure it boots
-    await asyncio.sleep(0.1)
+    # Wait until both prewarm workers have finished booting.
+    for _ in range(100):
+        if len(pool._idle_slots) == 2 and all(
+            s.boot_future.done() for s in pool._idle_slots
+        ):
+            break
+        await asyncio.sleep(0.02)
 
     res = await pool.run("op", "model-a", {})
     assert "worker_pid" in res
-    assert pool.total_spawns == 1
+    assert pool.total_spawns == 2
 
 
 @pytest.mark.asyncio
@@ -163,7 +168,15 @@ async def test_prewarm_boot_failure_releases_slot_and_does_not_hang(
         logger="google_meridian_mcp_server.execution.warm_worker_pool",
     ):
         pool.start_prewarm()
-        await asyncio.sleep(0.1)
+        for _ in range(100):
+            if (
+                pool.total_spawns == 2
+                and not pool._slots
+                and not pool._boot_tasks
+                and pool._reserved_slots == 0
+            ):
+                break
+            await asyncio.sleep(0.02)
 
     assert any(
         r.levelno == logging.WARNING
@@ -172,12 +185,12 @@ async def test_prewarm_boot_failure_releases_slot_and_does_not_hang(
         for r in caplog.records
     )
 
-    # Pre-warm failed, first run should spawn a new one and succeed if we override env.
+    # Pre-warm failed for both slots; first run should spawn a new one and succeed.
     pool._env_base["FAKE_BOOT_FAIL"] = "0"
 
     await pool.run("op", "model-a", {})
 
-    assert pool.total_spawns == 2
+    assert pool.total_spawns == 3
 
 
 @pytest.mark.asyncio
@@ -278,17 +291,17 @@ async def test_run_forwards_catalog_entry_if_provided(fake_pool_factory):
     from pathlib import Path
     from unittest import mock
 
-    orig_write_text = Path.write_text
+    orig_write_bytes = Path.write_bytes
 
     intercepted_req = None
 
-    def mock_write_text(self, data, encoding=None, errors=None):
+    def mock_write_bytes(self, data):
         nonlocal intercepted_req
         if self.name == "req.json":
             intercepted_req = json.loads(data)
-        return orig_write_text(self, data, encoding=encoding, errors=errors)
+        return orig_write_bytes(self, data)
 
-    with mock.patch("pathlib.Path.write_text", new=mock_write_text):
+    with mock.patch("pathlib.Path.write_bytes", new=mock_write_bytes):
         await pool.run("op", "model-with-entry", {}, catalog_entry=entry)
 
     assert intercepted_req is not None
@@ -296,7 +309,7 @@ async def test_run_forwards_catalog_entry_if_provided(fake_pool_factory):
     assert intercepted_req["catalog_entry"]["model_id"] == "model-with-entry"
 
     intercepted_req = None
-    with mock.patch("pathlib.Path.write_text", new=mock_write_text):
+    with mock.patch("pathlib.Path.write_bytes", new=mock_write_bytes):
         await pool.run("op", "model-without-entry", {})
 
     assert intercepted_req is not None
@@ -553,3 +566,243 @@ async def test_pre_send_serialization_error_does_not_leak_pool_slot(fake_pool_fa
     res = await asyncio.wait_for(pool.run("op", "model-a", {}), timeout=2.0)
     assert "worker_pid" in res
     assert pool.total_spawns == 1
+
+
+@pytest.mark.asyncio
+async def test_prewarm_spawns_all_pool_size_slots_in_parallel(fake_pool_factory):
+    pool = await fake_pool_factory(
+        prewarm=True,
+        pool_size=2,
+        env_base={"FAKE_BOOT_DELAY": "0.15"},
+    )
+    t0 = asyncio.get_running_loop().time()
+    pool.start_prewarm()
+
+    # Wait until both slots are idle and finished booting (no run() called yet).
+    for _ in range(100):
+        if len(pool._idle_slots) == 2 and all(
+            s.boot_future.done() for s in pool._idle_slots
+        ):
+            break
+        await asyncio.sleep(0.02)
+
+    elapsed = asyncio.get_running_loop().time() - t0
+    assert pool.total_spawns == 2
+    assert len(pool._idle_slots) == 2
+    assert all(
+        s.boot_future.done() and not s.boot_future.cancelled() for s in pool._idle_slots
+    )
+    # Two 0.15s boots in parallel should complete well under serial + overhead.
+    assert elapsed < 1.5
+
+
+@pytest.mark.asyncio
+async def test_acquire_slot_spawns_outside_condition_lock(
+    fake_pool_factory, monkeypatch
+):
+    pool = await fake_pool_factory(prewarm=False, pool_size=2, run_timeout=5.0)
+
+    # Warm slot 1 with model-a so it sits idle in the pool.
+    r1 = await pool.run("op", "model-a", {})
+    pid_a = r1["worker_pid"]
+    assert len(pool._idle_slots) == 1
+
+    # Intercept the next spawn (for model-b into spare capacity slot 2) so it blocks
+    # until explicitly released.
+    spawn_started = asyncio.Event()
+    release_spawn = asyncio.Event()
+    real_create = asyncio.create_subprocess_exec
+    intercepted = False
+
+    async def _slow_second_spawn(*args, **kwargs):
+        nonlocal intercepted
+        if not intercepted:
+            intercepted = True
+            spawn_started.set()
+            await release_spawn.wait()
+        return await real_create(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _slow_second_spawn)
+
+    slow_task = asyncio.create_task(pool.run("op", "model-b", {}))
+    await asyncio.wait_for(spawn_started.wait(), timeout=2.0)
+
+    # While slot 2 is mid-spawn, a concurrent call targeting idle slot 1 must complete
+    # immediately without waiting for slot 2's spawn.
+    fast_res = await asyncio.wait_for(pool.run("op", "model-a", {}), timeout=1.0)
+    assert fast_res["worker_pid"] == pid_a
+    assert not slow_task.done()
+
+    # Now release slot 2's spawn and confirm it finishes on a distinct worker.
+    release_spawn.set()
+    slow_res = await asyncio.wait_for(slow_task, timeout=3.0)
+    assert slow_res["worker_pid"] != pid_a
+    assert pool.total_spawns == 2
+
+
+@pytest.mark.asyncio
+async def test_acquire_slot_prefers_affinity_then_spare_capacity_then_least_loaded_idle(
+    fake_pool_factory,
+):
+    # Case 1 (prewarm=False, pool_size=2): spare capacity beats reusing an idle slot
+    # holding another model, while affinity reuses the slot holding the same model.
+    pool = await fake_pool_factory(prewarm=False, pool_size=2, run_timeout=5.0)
+
+    r_a1 = await pool.run("op", "model-a", {})
+    pid_a = r_a1["worker_pid"]
+    assert pool.total_spawns == 1
+
+    r_b1 = await pool.run("op", "model-b", {})
+    pid_b = r_b1["worker_pid"]
+    assert pid_b != pid_a
+    assert pool.total_spawns == 2
+
+    r_a2 = await pool.run("op", "model-a", {})
+    assert r_a2["worker_pid"] == pid_a
+    r_b2 = await pool.run("op", "model-b", {})
+    assert r_b2["worker_pid"] == pid_b
+
+    # Case 2 (prewarm=True, pool_size=2): with both prewarmed slots idle, requesting
+    # model-b after model-a picks the empty slot 2 rather than LIFO-reusing slot 1.
+    prewarm_pool = await fake_pool_factory(prewarm=True, pool_size=2, run_timeout=5.0)
+    prewarm_pool.start_prewarm()
+    for _ in range(100):
+        if len(prewarm_pool._idle_slots) == 2 and all(
+            s.boot_future.done() for s in prewarm_pool._idle_slots
+        ):
+            break
+        await asyncio.sleep(0.02)
+    assert len(prewarm_pool._idle_slots) == 2
+
+    p_a1 = await prewarm_pool.run("op", "model-a", {})
+    p_b1 = await prewarm_pool.run("op", "model-b", {})
+    assert p_b1["worker_pid"] != p_a1["worker_pid"]
+
+    p_a2 = await prewarm_pool.run("op", "model-a", {})
+    assert p_a2["worker_pid"] == p_a1["worker_pid"]
+    assert prewarm_pool.total_spawns == 2
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_lock_free_spawn_and_shutdown_during_boot_never_leak(
+    fake_pool_factory, tmp_path, monkeypatch
+):
+    # Part 1: cancelling a caller mid-spawn releases _reserved_slots, wakes waiters,
+    # and kills any late-arriving subprocess.
+    pool = await fake_pool_factory(
+        prewarm=False,
+        pool_size=1,
+        run_timeout=5.0,
+        workdir_root=tmp_path / "cancel_spawn",
+    )
+
+    spawn_started = asyncio.Event()
+    allow_late_spawn = asyncio.Event()
+    late_pids: list[int] = []
+    real_create = asyncio.create_subprocess_exec
+    first_call = True
+
+    async def _gated_first_spawn(*args, **kwargs):
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            spawn_started.set()
+            await allow_late_spawn.wait()
+            proc = await real_create(*args, **kwargs)
+            late_pids.append(proc.pid)
+            return proc
+        return await real_create(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _gated_first_spawn)
+
+    caller1 = asyncio.create_task(pool.run("op", "model-a", {}))
+    await asyncio.wait_for(spawn_started.wait(), timeout=2.0)
+    assert pool._reserved_slots == 1
+
+    # Queue a second caller that must wait on self._cond because pool_size=1 is reserved.
+    caller2 = asyncio.create_task(pool.run("op", "model-a", {}))
+    await asyncio.sleep(0.03)
+    assert not caller2.done()
+
+    # Cancel caller1 mid-spawn.
+    caller1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller1
+
+    # caller2 must wake up and succeed without deadlock.
+    res2 = await asyncio.wait_for(caller2, timeout=3.0)
+    assert res2["worker_pid"] > 0
+    assert pool._reserved_slots == 0
+
+    # Let the late-arriving spawn from cancelled caller1 resolve; deferred teardown must kill it.
+    allow_late_spawn.set()
+    for _ in range(100):
+        if late_pids and not _pid_alive(late_pids[0]) and not pool._cleanup_tasks:
+            break
+        await asyncio.sleep(0.02)
+    assert late_pids, "expected late subprocess to have resolved"
+    assert not _pid_alive(late_pids[0])
+
+    # Restore real create_subprocess_exec for Part 2.
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", real_create)
+
+    # Part 2: shutdown() while prewarm slots are mid-boot terminates every booting worker.
+    prewarm_dir = tmp_path / "prewarm_boot"
+    prewarm_pool = await fake_pool_factory(
+        prewarm=True,
+        pool_size=2,
+        run_timeout=5.0,
+        workdir_root=prewarm_dir,
+        env_base={"FAKE_BOOT_HANG": "1"},
+    )
+    prewarm_pool.start_prewarm()
+
+    def _started_pids(log_dir) -> list[int]:
+        pids = []
+        for p in log_dir.glob("worker-*.log"):
+            text = p.read_text(encoding="utf-8")
+            if "WORKER_START pid=" in text:
+                pids.append(int(text.split("WORKER_START pid=")[1].splitlines()[0]))
+        return pids
+
+    for _ in range(100):
+        if len(_started_pids(prewarm_dir)) == 2:
+            break
+        await asyncio.sleep(0.02)
+    booting_pids = _started_pids(prewarm_dir)
+    assert len(booting_pids) == 2
+
+    await prewarm_pool.shutdown()
+    for pid in booting_pids:
+        assert not _pid_alive(pid)
+    assert prewarm_pool._reserved_slots == 0
+    assert prewarm_pool._slots == []
+    assert prewarm_pool._idle_slots == []
+
+    # Part 3: shutdown() while acquire callers are mid-boot cancels & terminates all workers.
+    acquire_dir = tmp_path / "acquire_boot"
+    acquire_pool = await fake_pool_factory(
+        prewarm=False,
+        pool_size=2,
+        run_timeout=5.0,
+        workdir_root=acquire_dir,
+        env_base={"FAKE_BOOT_HANG": "1"},
+    )
+    req1 = asyncio.create_task(acquire_pool.run("op", "model-a", {}))
+    req2 = asyncio.create_task(acquire_pool.run("op", "model-b", {}))
+
+    for _ in range(100):
+        if len(_started_pids(acquire_dir)) == 2:
+            break
+        await asyncio.sleep(0.02)
+    acquire_pids = _started_pids(acquire_dir)
+    assert len(acquire_pids) == 2
+
+    await acquire_pool.shutdown()
+    for pid in acquire_pids:
+        assert not _pid_alive(pid)
+    for req in (req1, req2):
+        with pytest.raises((WorkerFailedError, asyncio.CancelledError)):
+            await asyncio.wait_for(req, timeout=2.0)
+    assert acquire_pool._reserved_slots == 0
+    assert acquire_pool._slots == []

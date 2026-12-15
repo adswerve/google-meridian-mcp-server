@@ -152,6 +152,13 @@ class BaseSubprocessExecutor:
                 BaseSubprocessExecutor.tail_log(logp),
             )
             raise WorkerFailedError(f"bad response (exit {rc})") from None
+        if not isinstance(payload, dict):
+            log.warning(
+                "analysis worker produced malformed response (exit %s); log tail:\n%s",
+                rc,
+                BaseSubprocessExecutor.tail_log(logp),
+            )
+            raise WorkerFailedError(f"malformed response (exit {rc})")
         if payload.get("ok"):
             return payload["result"]
         if "error" in payload:

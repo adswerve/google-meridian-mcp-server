@@ -279,14 +279,12 @@ async def test_workdir_setup_failure_translates_to_worker_failed(tmp_path, monke
     at workdir setup translate to a clean WorkerFailedError envelope, same as
     a spawn failure -- not escape as a raw OSError past the tool handlers'
     `except MeridianMcpError`."""
-    from google_meridian_mcp_server.execution import (
-        sync_subprocess_executor as sse_module,
-    )
+    import tempfile
 
     def _boom(dir=None):
         raise OSError("EMFILE: too many open files")
 
-    monkeypatch.setattr(sse_module.tempfile, "mkdtemp", _boom)
+    monkeypatch.setattr(tempfile, "mkdtemp", _boom)
 
     with pytest.raises(MeridianMcpError) as exc_info:
         await mk(tmp_path, OK).run("op", "m1", {})
