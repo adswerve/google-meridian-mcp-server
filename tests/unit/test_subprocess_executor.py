@@ -334,6 +334,7 @@ def test_subprocess_executor_builds_worker_command(tmp_path, monkeypatch):
         heartbeat_stale_seconds=60,
         log_root=tmp_path / "logs",
     )
+    monkeypatch.setattr(ex, "kill_group", lambda pid: None)
     try:
         reg.create(_run("a"))
         ex.submit(_run("a"))
@@ -394,6 +395,7 @@ def test_launch_redirects_and_new_session(monkeypatch, tmp_path):
         heartbeat_stale_seconds=60,
         log_root=tmp_path,
     )
+    monkeypatch.setattr(ex, "kill_group", lambda pid: None)
     try:
         handle = ex._launch(_run("r1"))
         assert "optimization-pool" in captured["argv"]
