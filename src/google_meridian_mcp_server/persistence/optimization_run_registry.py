@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import abc
-import json
 import os
 import re
 import tempfile
 from pathlib import Path
+
+import orjson
+from google.api_core.exceptions import NotFound, PreconditionFailed
 
 from google_meridian_mcp_server.domain.errors import MeridianMcpError
 from google_meridian_mcp_server.domain.optimization import (
@@ -102,12 +104,15 @@ class OptimizationRunRegistry(abc.ABC):
     def get_dispatch(self, run_id: str) -> OptimizationRunDispatch | None: ...
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    """Write *text* to *path* atomically via a same-directory temp file + os.replace."""
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write *data* to *path* atomically via a same-directory temp file + os.replace."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     fd_closed = False
     try:
-        os.write(fd, text.encode())
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
         os.fsync(fd)
         os.close(fd)
         fd_closed = True
@@ -120,6 +125,11 @@ def _atomic_write(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write *text* to *path* atomically via a same-directory temp file + os.replace."""
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def _read_text(path: Path) -> str:
@@ -184,7 +194,7 @@ class LocalOptimizationRunRegistry(OptimizationRunRegistry):
         d = self._run_dir(run_id)
         if not d.is_dir():
             raise RunNotFoundError(run_id)
-        _atomic_write(d / "result.json", json.dumps(result, indent=2))
+        _atomic_write_bytes(d / "result.json", orjson.dumps(result))
 
     def get_record(self, run_id: str) -> OptimizationRun:
         path = self._run_dir(run_id) / "record.json"
@@ -201,11 +211,11 @@ class LocalOptimizationRunRegistry(OptimizationRunRegistry):
         return OptimizationRunState.model_validate_json(_read_text(path))
 
     def get_result(self, run_id: str) -> dict:
-        state = self.get_state(run_id)
         path = self._run_dir(run_id) / "result.json"
         if not path.is_file():
+            state = self.get_state(run_id)
             raise ResultNotReadyError(run_id, state.status.value)
-        return json.loads(_read_text(path))
+        return orjson.loads(path.read_bytes())
 
     def list(self, *, model_id=None, status=None, limit=None):
         if not self._runs.is_dir():
@@ -355,33 +365,44 @@ class GcsOptimizationRunRegistry(OptimizationRunRegistry):
 
     def get_state_generation(self, run_id: str) -> int | None:
         blob = self._blob(f"{self._run_prefix(run_id)}/state.json")
-        return blob.generation if blob.exists() else None
+        try:
+            blob.reload()
+        except NotFound:
+            return None
+        return blob.generation
 
     def write_result(self, run_id: str, result: dict) -> None:
         self._blob(f"{self._run_prefix(run_id)}/result.json").upload_from_string(
-            json.dumps(result, indent=2)
+            orjson.dumps(result), content_type="application/json"
         )
 
     def get_record(self, run_id: str) -> OptimizationRun:
         blob = self._blob(f"{self._run_prefix(run_id)}/record.json")
-        if not blob.exists():
-            raise RunNotFoundError(run_id)
-        return OptimizationRun.model_validate_json(blob.download_as_text())
+        try:
+            text = blob.download_as_text()
+        except NotFound:
+            raise RunNotFoundError(run_id) from None
+        return OptimizationRun.model_validate_json(text)
 
     def get_state(self, run_id: str) -> OptimizationRunState:
-        blob = self._blob(f"{self._run_prefix(run_id)}/state.json")
-        if not blob.exists():
-            if not self._blob(f"{self._run_prefix(run_id)}/record.json").exists():
-                raise RunNotFoundError(run_id)
+        prefix = self._run_prefix(run_id)
+        blob = self._blob(f"{prefix}/state.json")
+        try:
+            text = blob.download_as_text()
+        except NotFound:
+            if not self._blob(f"{prefix}/record.json").exists():
+                raise RunNotFoundError(run_id) from None
             return OptimizationRunState(run_id=run_id, status=RunStatus.QUEUED)
-        return OptimizationRunState.model_validate_json(blob.download_as_text())
+        return OptimizationRunState.model_validate_json(text)
 
     def get_result(self, run_id: str) -> dict:
-        state = self.get_state(run_id)
         blob = self._blob(f"{self._run_prefix(run_id)}/result.json")
-        if not blob.exists():
-            raise ResultNotReadyError(run_id, state.status.value)
-        return json.loads(blob.download_as_text())
+        try:
+            raw = blob.download_as_bytes()
+        except NotFound:
+            state = self.get_state(run_id)
+            raise ResultNotReadyError(run_id, state.status.value) from None
+        return orjson.loads(raw)
 
     def list(self, *, model_id=None, status=None, limit=None):
         prefix = f"{self._prefix}/runs/"
@@ -416,23 +437,27 @@ class GcsOptimizationRunRegistry(OptimizationRunRegistry):
     def delete(self, run_id: str) -> None:
         prefix = self._run_prefix(run_id)
         record = self._blob(f"{prefix}/record.json")
-        if not record.exists():
-            raise RunNotFoundError(run_id)
-        fp = OptimizationRun.model_validate_json(
-            record.download_as_text()
-        ).config_fingerprint
+        try:
+            record_text = record.download_as_text()
+        except NotFound:
+            raise RunNotFoundError(run_id) from None
+        fp = OptimizationRun.model_validate_json(record_text).config_fingerprint
         pointer = self._blob(f"{self._prefix}/index/by_fingerprint/{fp}")
-        if pointer.exists() and pointer.download_as_text().strip() == run_id:
-            pointer.delete()
+        try:
+            if pointer.download_as_text().strip() == run_id:
+                pointer.delete()
+        except NotFound:
+            pass
         for name in (
             f"{prefix}/record.json",
             f"{prefix}/state.json",
             f"{prefix}/result.json",
             f"{prefix}/dispatch.json",
         ):
-            blob = self._blob(name)
-            if blob.exists():
-                blob.delete()
+            try:
+                self._blob(name).delete()
+            except NotFound:
+                pass
 
     def find_by_fingerprint(self, fingerprint: str) -> str | None:
         try:
@@ -440,7 +465,10 @@ class GcsOptimizationRunRegistry(OptimizationRunRegistry):
         except ValueError:
             return None
         blob = self._blob(f"{self._prefix}/index/by_fingerprint/{safe_fp}")
-        return blob.download_as_text().strip() if blob.exists() else None
+        try:
+            return blob.download_as_text().strip()
+        except NotFound:
+            return None
 
     def put_fingerprint(self, fingerprint: str, run_id: str) -> None:
         safe_fp = _validate_fingerprint(fingerprint)
@@ -450,8 +478,6 @@ class GcsOptimizationRunRegistry(OptimizationRunRegistry):
         )
 
     def claim_dispatch(self, dispatch: OptimizationRunDispatch) -> bool:
-        from google.api_core.exceptions import PreconditionFailed
-
         blob = self._blob(f"{self._run_prefix(dispatch.run_id)}/dispatch.json")
         try:
             blob.upload_from_string(
@@ -468,6 +494,8 @@ class GcsOptimizationRunRegistry(OptimizationRunRegistry):
 
     def get_dispatch(self, run_id: str) -> OptimizationRunDispatch | None:
         blob = self._blob(f"{self._run_prefix(run_id)}/dispatch.json")
-        if not blob.exists():
+        try:
+            text = blob.download_as_text()
+        except NotFound:
             return None
-        return OptimizationRunDispatch.model_validate_json(blob.download_as_text())
+        return OptimizationRunDispatch.model_validate_json(text)
