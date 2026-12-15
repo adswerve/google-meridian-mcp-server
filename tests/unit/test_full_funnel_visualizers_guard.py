@@ -1,4 +1,4 @@
-"""FullFunnelModelFit mirrors ModelFit.__init__ from Meridian 2.1.x; fail on upgrade."""
+"""FullFunnelModelFit mirrors ModelFit.__init__ from Meridian 2.2.x; fail on upgrade."""
 
 import inspect
 from types import SimpleNamespace
@@ -12,14 +12,19 @@ from google_meridian_mcp_server.meridian.full_funnel.visualizers import (
 
 
 def test_model_fit_init_matches_the_mirrored_version():
-    assert meridian.__version__.startswith("2.1."), (
+    assert meridian.__version__.startswith("2.2."), (
         "Re-check FullFunnelModelFit.__init__ against visualizer.ModelFit.__init__, "
         "then update this guard."
     )
     params = list(inspect.signature(visualizer.ModelFit.__init__).parameters)
     assert params == ["self", "meridian", "use_kpi", "confidence_level"]
     source = inspect.getsource(visualizer.ModelFit.__init__)
-    for needle in ("expected_vs_actual_data", "_use_kpi(", "currency_module"):
+    for needle in (
+        "expected_vs_actual_data",
+        "_select_all_data",
+        "_use_kpi(",
+        "currency_module",
+    ):
         assert needle in source, needle
 
 

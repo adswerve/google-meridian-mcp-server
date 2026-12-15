@@ -24,19 +24,19 @@ def test_vendored_body_is_byte_identical_to_upstream():
     )
 
 
-def test_meridian_dependency_is_pinned_below_2_2():
+def test_meridian_dependency_is_pinned_below_2_3():
     deps = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
-    assert "google-meridian[schema,geox]>=2.1,<2.2" in deps
+    assert "google-meridian[schema,geox]>=2.2.2,<2.3" in deps
 
 
 def test_fastmcp_json_pins_the_same_meridian_range_as_pyproject():
     deps = json.loads(Path("fastmcp.json").read_text())["environment"]["dependencies"]
-    assert "google-meridian[schema,geox]>=2.1,<2.2" in deps
+    assert "google-meridian[schema,geox]>=2.2.2,<2.3" in deps
 
 
-def test_installed_meridian_is_a_validated_2_1_release():
+def test_installed_meridian_is_a_validated_2_2_release():
     version = importlib.metadata.version("google-meridian")
-    assert version.startswith("2.1."), (
+    assert version.startswith("2.2."), (
         f"Meridian {version} is not validated for the vendored full-funnel analyzer; "
         "re-vendor and re-run the full-funnel gates before widening the pin."
     )

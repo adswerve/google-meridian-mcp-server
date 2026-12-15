@@ -751,3 +751,53 @@ def test_supports_fast_path_guards() -> None:
         dtype=np.float64,
     ).mean(axis=(0, 1))
     np.testing.assert_allclose(got_lin[2], ref_1, rtol=1e-10, atol=1e-10)
+
+
+def test_float32_posterior_ec_slope_matches_meridian_precision() -> None:
+    """TF-trained float32 posteriors compute ec**slope in float32 inside Meridian."""
+    mmm = _build_synthetic_mmm(
+        seed=91, media_channels=["m0", "m1"], rf_channels=["rf0"]
+    )
+    post32 = mmm.inference_data.posterior.assign(
+        {
+            k: mmm.inference_data.posterior[k].astype(np.float32)
+            for k in ("ec_m", "slope_m", "ec_rf", "slope_rf")
+        }
+    )
+    mmm._inference_data = az.InferenceData(posterior=post32)
+    engine, analyzers, _ = _make_engine(mmm)
+
+    mults = [0.0, 0.75, 1.15, 1.8]
+    mult_grid = np.broadcast_to(
+        np.asarray(mults, dtype=np.float64)[:, None], (len(mults), 3)
+    ).copy()
+    got = engine.evaluate_multipliers(
+        None,
+        mult_grid,
+        selected_geos=None,
+        selected_times=None,
+        return_draws=True,
+    )
+    ref = _reference_incremental_by_multiplier(analyzers.primary, mults)
+    np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
+
+    got_opt_f, got_ds = engine.evaluate_optimal_frequency(
+        None,
+        selected_geos=None,
+        selected_times=None,
+        return_grid=True,
+    )
+    ref_ds = analyzers.primary.optimal_freq()
+    assert got_ds is not None
+    np.testing.assert_allclose(
+        got_opt_f,
+        np.asarray(ref_ds["optimal_frequency"].values, dtype=float),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        np.asarray(got_ds["roi"].values, dtype=float),
+        np.asarray(ref_ds["roi"].values, dtype=float),
+        rtol=1e-12,
+        atol=1e-12,
+    )

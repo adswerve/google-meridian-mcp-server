@@ -80,6 +80,25 @@ def _flat_param(dist_group: Any, name: str, total_draws: int, *tail: int) -> np.
     )
 
 
+def _flat_ec_pow_slope(
+    dist_group: Any,
+    ec_name: str,
+    slope_name: str,
+    total_draws: int,
+    n_channels: int,
+    hill_idx: list[int],
+) -> np.ndarray:
+    """Compute ``ec ** slope`` in posterior native dtype to match Meridian's
+    ``adstock_hill.compute_hill_powers`` bit-for-bit, then cast to float64."""
+    ec_raw = np.asarray(dist_group[ec_name].values).reshape(total_draws, n_channels)[
+        :, hill_idx
+    ]
+    slope_raw = np.asarray(dist_group[slope_name].values).reshape(
+        total_draws, n_channels
+    )[:, hill_idx]
+    return np.asarray(ec_raw**slope_raw, dtype=np.float64)
+
+
 def _sanitize_multipliers(
     multipliers: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -572,12 +591,13 @@ class CounterfactualEngine:
 
         sel_over_f = np.ones((len(freq_grid), total_draws, n_rf), dtype=np.float64)
         if hill_idx:
-            ec_rf = _flat_param(dist_group, "ec_rf", total_draws, n_rf)[:, hill_idx]
             slope_rf = _flat_param(dist_group, "slope_rf", total_draws, n_rf)[
                 :, hill_idx
             ]
             f_pow = freq_grid[:, None, None] ** slope_rf[None, :, :]
-            ec_pow = (ec_rf**slope_rf)[None, :, :]
+            ec_pow = _flat_ec_pow_slope(
+                dist_group, "ec_rf", "slope_rf", total_draws, n_rf, hill_idx
+            )[None, :, :]
             sel_over_f[:, :, hill_idx] = (f_pow / (f_pow + ec_pow)) / freq_grid[
                 :, None, None
             ]
@@ -660,8 +680,10 @@ class CounterfactualEngine:
 
         safe_m, is_zero, is_nan = _sanitize_multipliers(multipliers)
         alpha_flat = _flat_param(dist_group, "alpha_m", total_draws, n_media)
-        ec_flat = (
-            _flat_param(dist_group, "ec_m", total_draws, n_media)[:, hill_idx]
+        ec_pow_flat = (
+            _flat_ec_pow_slope(
+                dist_group, "ec_m", "slope_m", total_draws, n_media, hill_idx
+            )
             if hill_idx
             else None
         )
@@ -723,13 +745,13 @@ class CounterfactualEngine:
                     lin_base_sum += lin_base_b.sum(axis=0)
 
             if hill_idx:
-                assert ec_flat is not None and slope_flat is not None
-                ec_b, slope_b = ec_flat[b0:b1], slope_flat[b0:b1]
+                assert ec_pow_flat is not None and slope_flat is not None
+                slope_b = slope_flat[b0:b1]
                 a_pow_s = jnp.asarray(
                     np.maximum(a_bnt[:, :, hill_idx], 0.0) ** slope_b[:, None, :],
                     dtype=jnp.float64,
                 )
-                ec_pow_s = jnp.asarray(ec_b**slope_b, dtype=jnp.float64)
+                ec_pow_s = jnp.asarray(ec_pow_flat[b0:b1], dtype=jnp.float64)
                 w_hill = jnp.asarray(w_bnt[:, :, hill_idx], dtype=jnp.float64)
 
                 for k0 in range(0, n_mult, _MULT_CHUNK):
@@ -790,8 +812,10 @@ class CounterfactualEngine:
 
         alpha_flat = _flat_param(dist_group, "alpha_rf", total_draws, n_rf)
         beta_flat = _flat_param(dist_group, "beta_grf", total_draws, n_geos, n_rf)
-        ec_flat = (
-            _flat_param(dist_group, "ec_rf", total_draws, n_rf)[:, hill_idx]
+        ec_pow_flat = (
+            _flat_ec_pow_slope(
+                dist_group, "ec_rf", "slope_rf", total_draws, n_rf, hill_idx
+            )
             if hill_idx
             else None
         )
@@ -809,11 +833,11 @@ class CounterfactualEngine:
                 freq[None, :, :, :], (b1 - b0, n_geos, n_in_times, n_rf)
             ).copy()
             if hill_idx:
-                assert ec_flat is not None and slope_flat is not None
+                assert ec_pow_flat is not None and slope_flat is not None
                 f_h = np.maximum(freq[:, :, hill_idx], 0.0)
-                ec_b, slope_b = ec_flat[b0:b1], slope_flat[b0:b1]
+                slope_b = slope_flat[b0:b1]
                 f_pow = f_h[None, :, :, :] ** slope_b[:, None, None, :]
-                ec_pow = (ec_b**slope_b)[:, None, None, :]
+                ec_pow = ec_pow_flat[b0:b1, None, None, :]
                 sel_freq[:, :, :, hill_idx] = f_pow / (f_pow + ec_pow)
 
             rf_adstocked = _forward_adstock(
