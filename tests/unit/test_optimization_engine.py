@@ -591,6 +591,43 @@ def test_fallback_to_stock_budget_optimizer_when_unsupported(
     assert out.response_curves is not None
 
 
+def test_fallback_to_stock_budget_optimizer_when_changepoint_effect_passed(
+    synthetic_mmm: model_mod.Meridian, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loaded = LoadedModel("cp-effect-fallback-model", synthetic_mmm)
+    engine = loaded.optimization_engine
+    assert loaded.counterfactuals.supports_fast_path() is True
+
+    captured_kwargs: list[dict[str, Any]] = []
+    sentinel = object()
+
+    class _FakeResults:
+        nonoptimized_data = xr.Dataset()
+        optimized_data = xr.Dataset()
+        optimization_grid = sentinel
+        new_data = None
+
+        def get_response_curves(self) -> xr.Dataset | None:
+            return None
+
+    def fake_optimize(self: Any, **kwargs: Any) -> _FakeResults:
+        captured_kwargs.append(kwargs)
+        return _FakeResults()
+
+    monkeypatch.setattr(optimizer_mod.BudgetOptimizer, "optimize", fake_optimize)
+
+    out = engine.run(
+        {
+            "fixed_budget": True,
+            "_changepoint_effect": "last",
+        },
+        enrich_curves=False,
+    )
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["_changepoint_effect"] == "last"
+    assert out.optimization_grid is sentinel
+
+
 def test_optimizer_facade_delegates_to_engine_but_preserves_monkeypatch_hook(
     synthetic_mmm: model_mod.Meridian, monkeypatch: pytest.MonkeyPatch
 ) -> None:

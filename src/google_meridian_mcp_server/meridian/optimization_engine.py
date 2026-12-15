@@ -166,6 +166,7 @@ class OptimizationEngine:
                 new_data=raw_new, use_posterior=use_post
             )
             or (isinstance(has_cp, bool) and has_cp)
+            or kwargs.get("_changepoint_effect") is not None
             or kwargs.get("optimization_grid") is not None
         ):
             res = opt.optimize(**kwargs)

@@ -61,6 +61,10 @@ class ModelCatalog:
     def list_entries(self) -> list[ModelCatalogEntry]:
         return self._discovery.list_models()
 
+    def invalidate_discovery(self) -> None:
+        """Clear cached discovery entries so the next lookup re-discovers models."""
+        self._discovery.invalidate()
+
     def _resolve_entry(
         self, model_id: str, entry: ModelCatalogEntry | None
     ) -> ModelCatalogEntry:

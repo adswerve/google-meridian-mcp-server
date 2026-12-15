@@ -801,3 +801,44 @@ def test_float32_posterior_ec_slope_matches_meridian_precision() -> None:
         rtol=1e-12,
         atol=1e-12,
     )
+
+
+def test_supports_fast_path_rejects_changepoints() -> None:
+    # 1. Stage-2 model with non-empty changepoints mapping -> False; empty {} -> True.
+    mmm = _build_synthetic_mmm(seed=95)
+    engine, _, _ = _make_engine(mmm)
+    assert engine.supports_fast_path() is True
+
+    object.__setattr__(mmm.model_context.model_spec, "changepoints", {})
+    assert engine.supports_fast_path() is True
+
+    object.__setattr__(
+        mmm.model_context.model_spec,
+        "changepoints",
+        {"m0": ["2024-03-04"]},
+    )
+    assert engine.supports_fast_path() is False
+
+    # 2. Full-funnel model: clean Stage-2, but Stage-1 mediator has changepoints -> False.
+    stage2 = _build_synthetic_mmm(
+        seed=96,
+        media_channels=["m0", "m1"],
+        rf_channels=[],
+        organic_media_channels=["M1"],
+        saturation_spec={"m0": "hill", "m1": "hill", "M1": "none"},
+    )
+    mediator = _build_synthetic_mmm(
+        seed=97,
+        media_channels=["m0"],
+        rf_channels=[],
+        saturation_spec={"m0": "hill"},
+    )
+    ff_engine, _, _ = _make_engine(stage2, {"M1": mediator})
+    assert ff_engine.supports_fast_path() is True
+
+    object.__setattr__(
+        mediator.model_context.model_spec,
+        "changepoints",
+        {"m0": ["2024-03-04"]},
+    )
+    assert ff_engine.supports_fast_path() is False

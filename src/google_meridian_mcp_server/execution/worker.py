@@ -445,6 +445,9 @@ class OptimizationWorkerLoop:
             msg = orjson_loads_bytes(line.encode("utf-8"))
             run_id = msg["run_id"]
             try:
+                invalidate = getattr(self._catalog, "invalidate_discovery", None)
+                if callable(invalidate):
+                    invalidate()
                 rc = run_worker(
                     run_id,
                     registry=self._registry,

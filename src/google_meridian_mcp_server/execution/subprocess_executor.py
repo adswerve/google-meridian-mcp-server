@@ -351,7 +351,7 @@ class AsyncSubprocessExecutor(BaseExecutor, BaseSubprocessExecutor):
                 *self._handles.values(),
                 *self._active_handles.values(),
             ):
-                if getattr(handle, "done", False):
+                if not self._is_alive(handle):
                     continue
                 pid = handle.pid
                 if pid in seen_pids:
@@ -430,6 +430,7 @@ class AsyncSubprocessExecutor(BaseExecutor, BaseSubprocessExecutor):
             self.pump()
 
     def _reap(self) -> None:
+        dead: list[_WarmOptSlot] = []
         expired: list[_WarmOptSlot] = []
         with self._lock:
             super()._reap()
@@ -439,15 +440,16 @@ class AsyncSubprocessExecutor(BaseExecutor, BaseSubprocessExecutor):
             now = time.monotonic()
             kept: list[_WarmOptSlot] = []
             for slot in self._idle_slots:
-                if (
-                    slot.proc.poll() is not None
-                    or (now - slot.idle_since) >= self._idle_ttl_seconds
-                ):
+                if slot.proc.poll() is not None:
+                    dead.append(slot)
+                elif (now - slot.idle_since) >= self._idle_ttl_seconds:
                     expired.append(slot)
                 else:
                     kept.append(slot)
             self._idle_slots = kept
 
+        if dead:
+            self._cleanup_dead_slots(dead)
         if expired:
             self._close_idle_slots_gracefully(expired)
 

@@ -329,40 +329,57 @@ def test_cancel_kills_only_active_worker_preserving_idle_slot(
     assert ex.total_spawns == spawns_before
 
 
-def test_recycles_worker_on_nonzero_rc_or_max_rss_or_max_calls(pool_factory):
-    # 1. Non-zero rc recycles slot (does not return to _idle_slots).
-    reg, ex_rc = pool_factory(max_parallel=1, max_calls=10, max_rss_mib=2048)
+def test_recycles_worker_on_nonzero_rc_or_max_rss_or_max_calls(
+    pool_factory, tmp_path: Path
+):
+    # 1. Non-zero rc recycles slot (does not return to _idle_slots) and retains log.
+    rc_logs = tmp_path / "rc_logs"
+    reg, ex_rc = pool_factory(
+        max_parallel=1, max_calls=10, max_rss_mib=2048, log_root=rc_logs
+    )
     _submit_and_wait(
         reg,
         ex_rc,
         _make_run("rc1", model_id="m1", opts={"rc": 1}),
         expected_status=RunStatus.FAILED,
     )
+    _wait_until(lambda: not ex_rc._waiters)
     assert ex_rc._idle_slots == []
+    assert len(list(rc_logs.glob("opt-worker-*.log"))) == 1
     res_next = _submit_and_wait(reg, ex_rc, _make_run("rc2", model_id="m1"))
     assert res_next is not None
     assert ex_rc.total_spawns == 2
 
-    # 2. RSS >= max_rss_mib recycles slot.
-    _, ex_rss = pool_factory(max_parallel=1, max_calls=10, max_rss_mib=500)
+    # 2. RSS >= max_rss_mib recycles slot cleanly and unlinks log.
+    rss_logs = tmp_path / "rss_logs"
+    _, ex_rss = pool_factory(
+        max_parallel=1, max_calls=10, max_rss_mib=500, log_root=rss_logs
+    )
     res_hi = _submit_and_wait(
         reg, ex_rss, _make_run("rss1", model_id="m1", opts={"rss_mib": 500})
     )
+    _wait_until(lambda: not ex_rss._waiters)
     assert res_hi is not None
     assert ex_rss._idle_slots == []
+    assert list(rss_logs.glob("opt-worker-*.log")) == []
     res_hi2 = _submit_and_wait(reg, ex_rss, _make_run("rss2", model_id="m1"))
     assert res_hi2 is not None
     assert res_hi2["worker_pid"] != res_hi["worker_pid"]
     assert ex_rss.total_spawns == 2
 
-    # 3. calls_served >= max_calls recycles slot.
-    _, ex_calls = pool_factory(max_parallel=1, max_calls=2, max_rss_mib=2048)
+    # 3. calls_served >= max_calls recycles slot cleanly and unlinks log.
+    calls_logs = tmp_path / "calls_logs"
+    _, ex_calls = pool_factory(
+        max_parallel=1, max_calls=2, max_rss_mib=2048, log_root=calls_logs
+    )
     c1 = _submit_and_wait(reg, ex_calls, _make_run("c1", model_id="m1"))
     assert len(ex_calls._idle_slots) == 1
     c2 = _submit_and_wait(reg, ex_calls, _make_run("c2", model_id="m1"))
+    _wait_until(lambda: not ex_calls._waiters)
     assert c1 is not None and c2 is not None
     assert c2["worker_pid"] == c1["worker_pid"]
     assert ex_calls._idle_slots == []
+    assert list(calls_logs.glob("opt-worker-*.log")) == []
     c3 = _submit_and_wait(reg, ex_calls, _make_run("c3", model_id="m1"))
     assert c3 is not None
     assert c3["worker_pid"] != c1["worker_pid"]
@@ -390,6 +407,57 @@ def test_idle_ttl_reaps_expired_idle_workers_during_reap(pool_factory, tmp_path:
     assert not _pid_alive(pid)
     assert (marker_dir / f"clean-{pid}").exists()
     assert not log_path.exists()
+
+
+def test_reap_retains_log_for_dead_idle_worker_and_unlinks_ttl_expired(
+    pool_factory, tmp_path: Path
+):
+    marker_dir = tmp_path / "reap_partition_markers"
+    marker_dir.mkdir()
+    reg, ex = pool_factory(
+        max_parallel=2,
+        idle_ttl_seconds=0.15,
+        env_base={"FAKE_EXIT_MARKER_DIR": str(marker_dir)},
+    )
+    gate = tmp_path / "reap_gate"
+    started1 = tmp_path / "reap_started1"
+    started2 = tmp_path / "reap_started2"
+
+    r1 = _make_run(
+        "rp1",
+        model_id="m1",
+        opts={"started_file": str(started1), "wait_file": str(gate)},
+    )
+    r2 = _make_run(
+        "rp2",
+        model_id="m2",
+        opts={"started_file": str(started2), "wait_file": str(gate)},
+    )
+    reg.create(r1)
+    reg.create(r2)
+    ex.submit(r1)
+    ex.submit(r2)
+    _wait_until(lambda: started1.exists() and started2.exists())
+    gate.write_text("go", encoding="utf-8")
+    _wait_until(lambda: len(ex._idle_slots) == 2)
+
+    dead_slot, ttl_slot = ex._idle_slots[0], ex._idle_slots[1]
+    dead_log = dead_slot.log_path
+    ttl_log = ttl_slot.log_path
+    ttl_pid = ttl_slot.proc.pid
+
+    # Kill one idle worker unexpectedly while leaving the other healthy until TTL elapses.
+    os.kill(dead_slot.proc.pid, signal.SIGKILL)
+    dead_slot.proc.wait(timeout=5)
+    assert dead_slot.proc.poll() is not None
+
+    time.sleep(0.2)
+    ex.pump()
+
+    assert ex._idle_slots == []
+    assert dead_log.exists()
+    assert not ttl_log.exists()
+    assert (marker_dir / f"clean-{ttl_pid}").exists()
 
 
 def test_dead_idle_slot_recovers_transparently_on_launch(pool_factory):
@@ -615,6 +683,138 @@ def test_optimization_worker_loop_serves_multiple_runs_via_run_worker(
     assert lines[4]["ok"] is True
     assert lines[4]["rc"] == 0
     assert lines[4]["models"] == ["model-r1", "model-fail-rc", "model-r2"]
+
+
+def test_optimization_worker_loop_refreshes_discovery_for_new_and_updated_models(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from datetime import datetime, timezone
+
+    import google_meridian_mcp_server.meridian.catalog as catalog_mod
+    from google_meridian_mcp_server.domain.models import (
+        ModelCatalogEntry,
+        ModelFormat,
+        PersistenceBackend,
+    )
+    from google_meridian_mcp_server.execution.worker import OptimizationWorkerLoop
+    from google_meridian_mcp_server.meridian.catalog import ModelCatalog
+    from google_meridian_mcp_server.persistence.base import ModelProvider
+    from google_meridian_mcp_server.persistence.cache import (
+        DiscoveryCache,
+        MaterializationCache,
+    )
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    m1_file = models_dir / "m1.binpb"
+    m1_file.write_text("m1-v1", encoding="utf-8")
+    m2_file = models_dir / "m2.binpb"
+
+    def _entry(model_id: str, path: Path, etag: str) -> ModelCatalogEntry:
+        return ModelCatalogEntry(
+            model_id=model_id,
+            display_name=model_id,
+            source_backend=PersistenceBackend.LOCAL.value,
+            source_path=str(path),
+            model_format=ModelFormat.BINPB.value,
+            etag_or_fingerprint=etag,
+            last_modified=datetime(2026, 12, 14, tzinfo=timezone.utc),
+        )
+
+    entries: list[ModelCatalogEntry] = [_entry("m1", m1_file, "etag-m1-v1")]
+
+    class _MutableProvider(ModelProvider):
+        def discover(self) -> list[ModelCatalogEntry]:
+            return list(entries)
+
+        def materialize(self, entry: ModelCatalogEntry, dest_dir: Path) -> Path:
+            return Path(entry.source_path)
+
+        def materialize_mediator(self, entry, mediator, dest_dir: Path) -> Path:
+            raise AssertionError("unused")
+
+    load_counts: dict[str, int] = {}
+
+    def _fake_load(path: Path) -> dict[str, Any]:
+        version = path.read_text(encoding="utf-8")
+        key = path.stem
+        load_counts[key] = load_counts.get(key, 0) + 1
+        return {"version": version}
+
+    class _FakeOptimizerFacade:
+        def __init__(self, loaded: Any) -> None:
+            self._loaded = loaded
+
+        def execute(self, config: Any) -> dict[str, Any]:
+            return {
+                "outcome_mode": "revenue",
+                "summary": {
+                    "non_optimized_efficiency": 1.0,
+                    "optimized_efficiency": 1.2,
+                    "optimized_budget": 100.0,
+                },
+                "loaded_version": self._loaded.mmm["version"],
+                "facade_id": id(self),
+            }
+
+    monkeypatch.setattr(catalog_mod, "load_meridian_model", _fake_load)
+    monkeypatch.setattr(catalog_mod, "OptimizerFacade", _FakeOptimizerFacade)
+
+    provider = _MutableProvider()
+    # Explicitly use the default 7200s (2-hour) DiscoveryCache TTL.
+    discovery = DiscoveryCache(provider)
+    assert discovery._ttl == 7200
+    catalog = ModelCatalog(
+        discovery,
+        MaterializationCache(provider, str(tmp_path / "cache")),
+        max_loaded_models=3,
+    )
+    reg = LocalOptimizationRunRegistry(str(tmp_path / "reg"))
+    for rid, mid in (
+        ("r1", "m1"),
+        ("r2", "m1"),
+        ("r3", "m2"),
+        ("r4", "m1"),
+    ):
+        reg.create(_make_run(rid, model_id=mid))
+
+    def _stdin_stream():
+        # Run 1: initial load of m1@v1
+        yield '{"run_id":"r1"}\n'
+        # Run 2: m1 unchanged -> should stay cached in RAM
+        yield '{"run_id":"r2"}\n'
+        # Add brand new model m2 while worker is already warm
+        m2_file.write_text("m2-v1", encoding="utf-8")
+        entries.append(_entry("m2", m2_file, "etag-m2-v1"))
+        yield '{"run_id":"r3"}\n'
+        # Replace m1 in place with a new ETag while worker is still warm
+        m1_file.write_text("m1-v2", encoding="utf-8")
+        entries[0] = _entry("m1", m1_file, "etag-m1-v2")
+        yield '{"run_id":"r4"}\n'
+
+    proto_out = io.StringIO()
+    loop = OptimizationWorkerLoop(catalog, reg, preimport_meridian=False)
+    exit_code = loop.run_forever(_stdin_stream(), proto_out)  # type: ignore[arg-type]
+
+    assert exit_code == 0
+    replies = [json.loads(line) for line in proto_out.getvalue().splitlines()][1:]
+    assert [r["rc"] for r in replies] == [0, 0, 0, 0]
+
+    res1 = reg.get_result("r1")
+    res2 = reg.get_result("r2")
+    res3 = reg.get_result("r3")
+    res4 = reg.get_result("r4")
+
+    # Unchanged model reused cached LoadedModel + OptimizerFacade without reload.
+    assert res1["loaded_version"] == "m1-v1"
+    assert res2["loaded_version"] == "m1-v1"
+    assert res2["facade_id"] == res1["facade_id"]
+    # Newly added model picked up immediately by warm worker.
+    assert res3["loaded_version"] == "m2-v1"
+    # Updated model reloaded with fresh weights + new OptimizerFacade.
+    assert res4["loaded_version"] == "m1-v2"
+    assert res4["facade_id"] != res1["facade_id"]
+    assert load_counts == {"m1": 2, "m2": 1}
 
 
 def test_config_validates_positive_idle_ttl(

@@ -143,6 +143,9 @@ def _model_supports_fast_path(
             ctx.kpi_transformer.population_scaled_stdev,
             ctx.population,
         )
+        changepoints = getattr(ctx.model_spec, "changepoints", None)
+        if isinstance(changepoints, Mapping) and bool(changepoints):
+            return False
         if n_media > 0 and ctx.media_tensors.media_transformer is None:
             return False
         if n_rf > 0 and (
