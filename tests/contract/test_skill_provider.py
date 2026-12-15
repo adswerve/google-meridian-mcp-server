@@ -10,6 +10,14 @@ from google_meridian_mcp_server.server import create_server
 SKILL_URI = "skill://meridian-analyst/SKILL.md"
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_local_config(monkeypatch, tmp_path):
+    """Keep skill contract tests independent of an optional local .env file."""
+    monkeypatch.setenv("PERSISTENCE_BACKEND", "local")
+    monkeypatch.setenv("LOCAL_MODELS_ROOT", str(tmp_path))
+    monkeypatch.setenv("ANALYSIS_POOL_PREWARM", "false")
+
+
 @pytest.mark.asyncio
 async def test_skill_resource_is_served_and_readable():
     mcp = create_server()
