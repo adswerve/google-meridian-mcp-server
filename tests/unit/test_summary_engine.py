@@ -734,12 +734,14 @@ def test_contribution_metrics_backsolves_baseline_and_sorts() -> None:
     assert set(filtered["channel"].tolist()) == {"baseline", "ch0"}
     assert filtered["incremental_outcome"].is_monotonic_decreasing
 
-    # include_non_paid=False excludes org0.
+    # include_non_paid=False excludes org0 and does not trigger mroi/mcpik passes.
     paid_only = engine.contribution_metrics(
         AnalysisFilters(include_non_paid=False), aggregate_times=True
     )
     assert "org0" not in paid_only["channel"].tolist()
     assert "baseline" in paid_only["channel"].tolist()
+    assert len(analyzer.inc_calls) == 1
+    assert all(c.get("scaling_factor1") != 1.01 for c in analyzer.inc_calls)
 
     # aggregate_times=False sorts by ['time', 'incremental_outcome'] [True, False].
     by_time = engine.contribution_metrics(AnalysisFilters(), aggregate_times=False)

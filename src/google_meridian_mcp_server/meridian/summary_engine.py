@@ -1094,6 +1094,7 @@ class PosteriorSummaryEngine:
                 confidence_level=confidence_level,
                 include_mroi=False,
                 include_cpik=False,
+                include_mcpik=False,
             )
 
         selected_channels: list[str] | None = None
