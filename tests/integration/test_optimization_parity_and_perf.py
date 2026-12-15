@@ -941,7 +941,10 @@ def test_cpu_latency_eval_geo_revenue_date_geo_sliced(
     t0 = time.perf_counter()
     res_30 = facade.run(config_30)
     elapsed_miss = time.perf_counter() - t0
-    cache_len_after_miss = len(eval_geo_revenue.optimization_engine._grid_cache)
+    assert len(eval_geo_revenue.optimization_engine._grid_cache) == 1
+    grid_before = next(iter(eval_geo_revenue.optimization_engine._grid_cache.values()))[
+        0
+    ]
 
     # Tighter bounds on the same geo+date slice must hit the LRU grid cache
     # without triggering Meridian's buggy _validate_grid.
@@ -955,7 +958,13 @@ def test_cpu_latency_eval_geo_revenue_date_geo_sliced(
     )
     assert res_30["summary"]["optimized_budget"] > 0
     assert res_20["summary"]["optimized_budget"] > 0
-    assert len(eval_geo_revenue.optimization_engine._grid_cache) == cache_len_after_miss
+    assert len(eval_geo_revenue.optimization_engine._grid_cache) == 1
+    grid_after = next(iter(eval_geo_revenue.optimization_engine._grid_cache.values()))[
+        0
+    ]
+    assert grid_after is grid_before, (
+        "Expected tighter geo+date slice to reuse the exact cached OptimizationGrid"
+    )
     assert elapsed_miss < 1.0, f"Expected < 1.0s, got {elapsed_miss:.3f}s"
     assert elapsed_hit < 1.0, f"Expected cache hit < 1.0s, got {elapsed_hit:.3f}s"
 
