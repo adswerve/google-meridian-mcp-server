@@ -89,6 +89,7 @@ class WarmWorkerPool(BaseSubprocessExecutor):
         self._reserved_slots = 0
         self._closed = False
         self._prewarm_tasks: set[asyncio.Task[None]] = set()
+        self._pending_log_opens: set[asyncio.Task[tuple[Path, IO[Any]]]] = set()
         self._boot_tasks: set[asyncio.Task[None]] = set()
         self.total_spawns = 0
 
@@ -130,12 +131,42 @@ class WarmWorkerPool(BaseSubprocessExecutor):
             self._reserved_slots -= 1
             self._cond.notify_all()
 
-    async def _spawn_slot_unlocked(self) -> WorkerSlot:
+    def _on_log_open_after_cancel(
+        self, log_task: asyncio.Task[tuple[Path, IO[Any]]]
+    ) -> None:
+        if not log_task.cancelled() and log_task.exception() is None:
+            logp, log_file = log_task.result()
+            self._handle.track_cleanup(
+                asyncio.to_thread(_close_and_unlink_log, log_file, logp)
+            )
+
+    async def _spawn_slot_unlocked(self) -> WorkerSlot | None:
+        if self._closed:
+            return None
         log_file: IO[Any] | None = None
         logp: Path | None = None
         handed_off = False
         try:
-            logp, log_file = await asyncio.to_thread(_open_worker_log_sync, self._root)
+            log_task: asyncio.Task[tuple[Path, IO[Any]]] = asyncio.ensure_future(
+                asyncio.to_thread(_open_worker_log_sync, self._root)
+            )
+            self._pending_log_opens.add(log_task)
+            log_task.add_done_callback(self._pending_log_opens.discard)
+            try:
+                logp, log_file = await asyncio.shield(log_task)
+            except asyncio.CancelledError:
+                handed_off = True
+                log_task.add_done_callback(self._on_log_open_after_cancel)
+                raise
+
+            if self._closed:
+                handed_off = True
+                cleanup_task = self._handle.track_cleanup(
+                    asyncio.to_thread(_close_and_unlink_log, log_file, logp)
+                )
+                await asyncio.shield(cleanup_task)
+                return None
+
             captured_log_file = log_file
             captured_logp = logp
             try:
@@ -153,16 +184,17 @@ class WarmWorkerPool(BaseSubprocessExecutor):
                 handed_off = True
                 raise
         except asyncio.CancelledError:
-            if not handed_off:
-                if log_file is not None:
-                    log_file.close()
-                if logp is not None:
-                    logp.unlink(missing_ok=True)
+            if not handed_off and log_file is not None and logp is not None:
+                self._handle.track_cleanup(
+                    asyncio.to_thread(_close_and_unlink_log, log_file, logp)
+                )
             raise
         except Exception as exc:  # noqa: BLE001 - translate spawn/setup failures
-            if log_file is not None:
+            if log_file is not None and logp is not None:
+                await asyncio.to_thread(_close_and_unlink_log, log_file, logp)
+            elif log_file is not None:
                 log_file.close()
-            if logp is not None:
+            elif logp is not None:
                 logp.unlink(missing_ok=True)
             raise WorkerFailedError(f"failed to spawn worker: {exc}") from exc
 
@@ -187,6 +219,8 @@ class WarmWorkerPool(BaseSubprocessExecutor):
         discard_task: asyncio.Task[None] | None = None
         try:
             slot = await self._spawn_slot_unlocked()
+            if slot is None:
+                return None
             async with self._cond:
                 self._reserved_slots -= 1
                 reservation_released = True
@@ -556,8 +590,25 @@ class WarmWorkerPool(BaseSubprocessExecutor):
         # 1. Cancel all pre-warm tasks.
         await self._handle.cancel_tasks(self._prewarm_tasks)
 
-        # 2. Cancel any pending spawns outside _cond.
-        await self._handle.cancel_tasks(self._handle.pending_spawns)
+        # 2. Settle all in-flight lock-free spawns (log-open thread calls and
+        #    pending subprocess spawns) until every reservation is released.
+        while True:
+            if self._pending_log_opens:
+                await asyncio.gather(
+                    *list(self._pending_log_opens), return_exceptions=True
+                )
+            await self._handle.cancel_tasks(self._handle.pending_spawns)
+            async with self._cond:
+                if self._reserved_slots == 0:
+                    break
+                if not self._pending_log_opens and not self._handle.pending_spawns:
+                    await self._cond.wait_for(
+                        lambda: (
+                            self._reserved_slots == 0
+                            or bool(self._pending_log_opens)
+                            or bool(self._handle.pending_spawns)
+                        )
+                    )
 
         # 3. Cancel any in-flight boot tasks.
         await self._handle.cancel_tasks(self._boot_tasks)
@@ -593,7 +644,9 @@ class WarmWorkerPool(BaseSubprocessExecutor):
         # 7. Drain prewarm, boot, pending spawns, reservations, and deferred cleanups.
         await self._handle.drain(
             extra_cancel_sets=(self._prewarm_tasks, self._boot_tasks),
-            still_busy=lambda: self._reserved_slots > 0,
+            still_busy=lambda: (
+                self._reserved_slots > 0 or bool(self._pending_log_opens)
+            ),
             max_rounds=100,
             logger=log,
         )

@@ -806,3 +806,141 @@ async def test_cancellation_during_lock_free_spawn_and_shutdown_during_boot_neve
             await asyncio.wait_for(req, timeout=2.0)
     assert acquire_pool._reserved_slots == 0
     assert acquire_pool._slots == []
+
+
+@pytest.mark.asyncio
+async def test_shutdown_and_cancel_mid_log_open_never_spawn_or_leak(
+    fake_pool_factory, tmp_path, monkeypatch, caplog
+):
+    import threading
+
+    from google_meridian_mcp_server.execution import warm_worker_pool as wwp
+
+    # Part 1: shutdown() while an acquire caller is blocked in _open_worker_log_sync
+    # waits for _reserved_slots == 0, logs no drain-cap warning, spawns zero processes,
+    # and cleans up the opened log file/fd.
+    log_dir = tmp_path / "shutdown_log_open"
+    pool = await fake_pool_factory(
+        prewarm=False,
+        pool_size=1,
+        run_timeout=5.0,
+        workdir_root=log_dir,
+    )
+
+    real_open_log = wwp._open_worker_log_sync
+    real_create = asyncio.create_subprocess_exec
+    entered_log_open = threading.Event()
+    release_log_open = threading.Event()
+    spawn_calls = 0
+
+    def _blocked_open_log(root):
+        entered_log_open.set()
+        release_log_open.wait(timeout=5.0)
+        return real_open_log(root)
+
+    async def _counting_create(*args, **kwargs):
+        nonlocal spawn_calls
+        spawn_calls += 1
+        return await real_create(*args, **kwargs)
+
+    monkeypatch.setattr(wwp, "_open_worker_log_sync", _blocked_open_log)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _counting_create)
+
+    caller = asyncio.create_task(pool.run("op", "model-a", {}))
+    for _ in range(100):
+        if entered_log_open.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert entered_log_open.is_set()
+    assert pool._reserved_slots == 1
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_meridian_mcp_server.execution.warm_worker_pool",
+    ):
+        shutdown_task = asyncio.create_task(pool.shutdown())
+        # Give shutdown() plenty of event-loop turns; it must wait for the in-flight
+        # log-open instead of spinning out on sleep(0) and returning early.
+        await asyncio.sleep(0.05)
+        assert not shutdown_task.done()
+
+        release_log_open.set()
+        await asyncio.wait_for(shutdown_task, timeout=3.0)
+
+    with pytest.raises(WorkerFailedError, match="shut down"):
+        await asyncio.wait_for(caller, timeout=2.0)
+
+    assert pool._reserved_slots == 0
+    assert pool._pending_log_opens == set()
+    assert pool._cleanup_tasks == set()
+    assert pool.total_spawns == 0
+    assert spawn_calls == 0
+    assert list(log_dir.glob("worker-*.log")) == []
+    assert not any("iteration cap" in rec.getMessage() for rec in caplog.records)
+
+    # Part 2: cancelling a caller mid-_open_worker_log_sync releases _reserved_slots
+    # and cleans up (log_file, logp) once the background thread finishes.
+    cancel_dir = tmp_path / "cancel_log_open"
+    cancel_pool = await fake_pool_factory(
+        prewarm=False,
+        pool_size=1,
+        run_timeout=5.0,
+        workdir_root=cancel_dir,
+    )
+    entered_cancel = threading.Event()
+    release_cancel = threading.Event()
+    opened_files: list[tuple] = []
+    first_open = True
+
+    def _gated_cancel_open(root):
+        nonlocal first_open
+        if first_open:
+            first_open = False
+            entered_cancel.set()
+            release_cancel.wait(timeout=5.0)
+            pair = real_open_log(root)
+            opened_files.append(pair)
+            return pair
+        return real_open_log(root)
+
+    monkeypatch.setattr(wwp, "_open_worker_log_sync", _gated_cancel_open)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", real_create)
+
+    c1 = asyncio.create_task(cancel_pool.run("op", "model-a", {}))
+    for _ in range(100):
+        if entered_cancel.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert entered_cancel.is_set()
+    assert cancel_pool._reserved_slots == 1
+
+    c2 = asyncio.create_task(cancel_pool.run("op", "model-a", {}))
+    await asyncio.sleep(0.02)
+    assert not c2.done()
+
+    c1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await c1
+
+    # c2 must wake up and succeed without waiting on c1's late log open.
+    res = await asyncio.wait_for(c2, timeout=3.0)
+    assert res["worker_pid"] > 0
+    assert cancel_pool._reserved_slots == 0
+
+    # Release c1's background log-open; deferred cleanup must close and unlink it.
+    release_cancel.set()
+    for _ in range(100):
+        if (
+            opened_files
+            and opened_files[0][1].closed
+            and not opened_files[0][0].exists()
+            and not cancel_pool._pending_log_opens
+            and not cancel_pool._cleanup_tasks
+        ):
+            break
+        await asyncio.sleep(0.02)
+
+    assert opened_files, "expected background log open to complete"
+    late_logp, late_log_file = opened_files[0]
+    assert late_log_file.closed
+    assert not late_logp.exists()
