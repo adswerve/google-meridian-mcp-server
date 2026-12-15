@@ -26,7 +26,12 @@ class _FakeFastMCP:
         self.providers.append(provider)
 
 
-def _runtime_config(backend: str, poll_interval: float = 30.0) -> SimpleNamespace:
+def _runtime_config(
+    backend: str,
+    poll_interval: float = 30.0,
+    *,
+    analysis_pool_prewarm: bool = False,
+) -> SimpleNamespace:
     return SimpleNamespace(
         transport="streamable-http",
         persistence_backend=backend,
@@ -40,8 +45,14 @@ def _runtime_config(backend: str, poll_interval: float = 30.0) -> SimpleNamespac
         optimization_gcs_prefix="optimizations/",
         optimization_max_parallel=2,
         optimization_poll_interval_seconds=poll_interval,
+        optimization_worker_idle_ttl_seconds=600.0,
         optimization_tier="local",
         analysis_worker_timeout=300.0,
+        analysis_pool_size=2,
+        worker_max_loaded_models=3,
+        worker_max_calls=100,
+        worker_max_rss_mib=2048,
+        analysis_pool_prewarm=analysis_pool_prewarm,
     )
 
 
@@ -85,7 +96,7 @@ async def test_lifespan_selects_expected_provider(
         # Task 11: the server drops the full model_catalog entirely -- the
         # subprocess runner is the only thing that ever touches Meridian.
         analysis_runner = state["analysis_runner"]
-        assert isinstance(analysis_runner, server.SyncSubprocessExecutor)
+        assert isinstance(analysis_runner, server.WarmWorkerPool)
         expected = (
             "GcsOptimizationRunRegistry"
             if backend == "gcs"
@@ -108,14 +119,67 @@ async def test_lifespan_shuts_down_analysis_runner_on_exit(
     monkeypatch.setattr(server, "ResultCache", mock.Mock(return_value=object()))
 
     shutdown = mock.AsyncMock()
-    monkeypatch.setattr(
-        server.SyncSubprocessExecutor, "shutdown", shutdown, raising=True
-    )
+    monkeypatch.setattr(server.WarmWorkerPool, "shutdown", shutdown, raising=True)
 
     async with server._lifespan(SimpleNamespace()):
         shutdown.assert_not_called()
 
     shutdown.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shuts_down_optimization_executor_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from google_meridian_mcp_server.execution.subprocess_executor import (
+        AsyncSubprocessExecutor,
+    )
+
+    monkeypatch.setattr(server, "load_config", lambda: _runtime_config("local"))
+    monkeypatch.setattr(
+        server, "build_discovery_cache", mock.Mock(return_value=object())
+    )
+    monkeypatch.setattr(server, "ResultCache", mock.Mock(return_value=object()))
+
+    opt_shutdown = mock.Mock()
+    monkeypatch.setattr(AsyncSubprocessExecutor, "shutdown", opt_shutdown, raising=True)
+
+    async with server._lifespan(SimpleNamespace()):
+        opt_shutdown.assert_not_called()
+
+    opt_shutdown.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_wires_warm_worker_pool_and_starts_prewarm(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = _runtime_config("local", analysis_pool_prewarm=True)
+    cfg.analysis_pool_size = 4
+    cfg.worker_max_loaded_models = 5
+    cfg.worker_max_calls = 50
+    cfg.worker_max_rss_mib = 1024
+    monkeypatch.setattr(server, "load_config", lambda: cfg)
+    monkeypatch.setattr(
+        server, "build_discovery_cache", mock.Mock(return_value=object())
+    )
+    monkeypatch.setattr(server, "ResultCache", mock.Mock(return_value=object()))
+
+    start_prewarm = mock.Mock()
+    monkeypatch.setattr(
+        server.WarmWorkerPool, "start_prewarm", start_prewarm, raising=True
+    )
+
+    async with server._lifespan(SimpleNamespace()) as state:
+        pool = state["analysis_runner"]
+        assert isinstance(pool, server.WarmWorkerPool)
+        assert pool._pool_size == 4
+        assert pool._max_calls == 50
+        assert pool._max_rss_mib == 1024
+        assert pool._prewarm is True
+        assert pool._run_timeout == 300.0
+        assert pool._env_base["WORKER_MAX_LOADED_MODELS"] == "5"
+        start_prewarm.assert_called_once_with()
 
 
 @pytest.mark.asyncio

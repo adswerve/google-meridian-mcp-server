@@ -279,14 +279,12 @@ async def test_workdir_setup_failure_translates_to_worker_failed(tmp_path, monke
     at workdir setup translate to a clean WorkerFailedError envelope, same as
     a spawn failure -- not escape as a raw OSError past the tool handlers'
     `except MeridianMcpError`."""
-    from google_meridian_mcp_server.execution import (
-        sync_subprocess_executor as sse_module,
-    )
+    import tempfile
 
     def _boom(dir=None):
         raise OSError("EMFILE: too many open files")
 
-    monkeypatch.setattr(sse_module.tempfile, "mkdtemp", _boom)
+    monkeypatch.setattr(tempfile, "mkdtemp", _boom)
 
     with pytest.raises(MeridianMcpError) as exc_info:
         await mk(tmp_path, OK).run("op", "m1", {})
@@ -296,11 +294,11 @@ async def test_workdir_setup_failure_translates_to_worker_failed(tmp_path, monke
 
 
 async def test_tail_reads_only_the_end_of_a_large_log(tmp_path):
-    """F10a: _tail must never read a multi-GB log fully into memory -- it
+    """F10a: tail_log must never read a multi-GB log fully into memory -- it
     seeks from the end and reads only the last _LOG_TAIL bytes (approx),
     even for a log much larger than that."""
+    from google_meridian_mcp_server.execution.base_subprocess import _LOG_TAIL
     from google_meridian_mcp_server.execution.sync_subprocess_executor import (
-        _LOG_TAIL,
         SyncSubprocessExecutor,
     )
 
@@ -311,7 +309,7 @@ async def test_tail_reads_only_the_end_of_a_large_log(tmp_path):
     logp.write_text(content)
     assert logp.stat().st_size > _LOG_TAIL * 5  # sanity: genuinely large
 
-    tail = SyncSubprocessExecutor._tail(str(logp))
+    tail = SyncSubprocessExecutor.tail_log(str(logp))
 
     assert len(tail.encode("utf-8", "replace")) <= _LOG_TAIL
     assert tail == content[-_LOG_TAIL:]
@@ -327,7 +325,7 @@ async def test_tail_handles_file_smaller_than_tail_limit(tmp_path):
     logp = tmp_path / "small.log"
     logp.write_text("hello world")
 
-    assert SyncSubprocessExecutor._tail(str(logp)) == "hello world"
+    assert SyncSubprocessExecutor.tail_log(str(logp)) == "hello world"
 
 
 def test_sweep_stale_entries_removes_old_keeps_new(tmp_path):

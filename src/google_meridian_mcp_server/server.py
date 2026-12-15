@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -21,9 +22,9 @@ from google_meridian_mcp_server.domain.models import Transport
 from google_meridian_mcp_server.execution.subprocess_executor import DEFAULT_LOG_ROOT
 from google_meridian_mcp_server.execution.sync_subprocess_executor import (
     DEFAULT_WORKDIR_ROOT,
-    SyncSubprocessExecutor,
     sweep_stale_entries,
 )
+from google_meridian_mcp_server.execution.warm_worker_pool import WarmWorkerPool
 from google_meridian_mcp_server.persistence.cache import ResultCache
 from google_meridian_mcp_server.transport.tools import register_tools
 
@@ -76,8 +77,12 @@ async def _lifespan(server: FastMCP):
     except Exception:  # noqa: BLE001 - reconcile is best-effort startup hygiene
         log.warning("startup orphan reconcile failed", exc_info=True)
 
-    analysis_runner = SyncSubprocessExecutor(
+    analysis_runner = WarmWorkerPool(
         run_timeout=cfg.analysis_worker_timeout,
+        pool_size=cfg.analysis_pool_size,
+        max_calls=cfg.worker_max_calls,
+        max_rss_mib=cfg.worker_max_rss_mib,
+        prewarm=cfg.analysis_pool_prewarm,
         env_base={
             "PERSISTENCE_BACKEND": cfg.persistence_backend,
             **(
@@ -92,6 +97,7 @@ async def _lifespan(server: FastMCP):
                 else {}
             ),
             "MODEL_CACHE_ROOT": cfg.model_cache_root,
+            "WORKER_MAX_LOADED_MODELS": str(cfg.worker_max_loaded_models),
         },
     )
 
@@ -118,6 +124,7 @@ async def _lifespan(server: FastMCP):
         cfg.optimization_poll_interval_seconds,
         cfg.optimization_max_parallel,
     )
+    analysis_runner.start_prewarm()
 
     try:
         yield {
@@ -130,6 +137,8 @@ async def _lifespan(server: FastMCP):
         }
     finally:
         await stop_queue_poller(queue_poller)
+        if hasattr(optimization_executor, "shutdown"):
+            await asyncio.to_thread(optimization_executor.shutdown)
         await analysis_runner.shutdown()
 
 

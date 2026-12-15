@@ -25,6 +25,10 @@ from google_meridian_mcp_server.domain.errors import (
     InvalidOutputTypeError,
 )
 from google_meridian_mcp_server.domain.filters import AnalysisFilters, normalize_filters
+from google_meridian_mcp_server.domain.result_builder import (
+    SpendScenarioFormatter,
+    TableResultBuilder,
+)
 from google_meridian_mcp_server.persistence.cache import ResultCache
 from google_meridian_mcp_server.services.analysis_service import AnalysisService
 
@@ -40,14 +44,16 @@ DEFAULT_FILTERS = {
 
 
 class FakeRunner:
-    """Stand-in for ``SyncSubprocessExecutor``: records calls, returns a stub."""
+    """Stand-in for ``WarmWorkerPool``: records calls, returns a stub."""
 
     def __init__(self, result_factory=None):
         self.calls: list[tuple[str, str, dict]] = []
+        self.catalog_entries: list[object] = []
         self._result_factory = result_factory
 
-    async def run(self, operation, model_id, params):
+    async def run(self, operation, model_id, params, *, catalog_entry=None):
         self.calls.append((operation, model_id, params))
+        self.catalog_entries.append(catalog_entry)
         if self._result_factory is not None:
             return self._result_factory(operation, model_id, params)
         return {
@@ -150,14 +156,14 @@ class TestRoundMeasure:
         ],
     )
     def test_rounds_floats_to_six_significant_figures(self, value, expected):
-        result = AnalysisService._round_measure(value)
+        result = TableResultBuilder.round_measure(value)
         assert result == expected
         assert type(result) is type(expected)
 
     def test_bool_is_not_rounded_as_float(self):
         # bool is a subclass of int/float; it must pass through untouched.
-        assert AnalysisService._round_measure(True) is True
-        assert AnalysisService._round_measure(False) is False
+        assert TableResultBuilder.round_measure(True) is True
+        assert TableResultBuilder.round_measure(False) is False
 
 
 class TestNormalizeDatasetSelection:
@@ -472,7 +478,7 @@ async def test_second_identical_call_uses_cache_and_does_not_spawn():
 
 class TestBuildSpendScenario:
     def test_revenue_mode_computes_roi_family(self):
-        result = AnalysisService._build_spend_scenario(
+        result = SpendScenarioFormatter.build(
             model_id="m1",
             channel="search",
             channel_type="paid_media",
@@ -494,7 +500,7 @@ class TestBuildSpendScenario:
         assert result["base_outcome"] == {"mean": 400.0, "ci_lo": 350.0, "ci_hi": 450.0}
 
     def test_kpi_mode_computes_cpik_family(self):
-        result = AnalysisService._build_spend_scenario(
+        result = SpendScenarioFormatter.build(
             model_id="m1",
             channel="search",
             channel_type="paid_media",
@@ -511,7 +517,7 @@ class TestBuildSpendScenario:
         assert result["efficiency_at_new"] == pytest.approx(0.26087, rel=1e-4)
 
     def test_zero_lift_yields_null_efficiency(self):
-        result = AnalysisService._build_spend_scenario(
+        result = SpendScenarioFormatter.build(
             model_id="m1",
             channel="search",
             channel_type="paid_media",
@@ -528,7 +534,7 @@ class TestBuildSpendScenario:
     def test_kpi_negative_marginal_returns_negative_float(self):
         # base_mean=400.0, new_mean=360.0 -> delta=-40.0
         # KPI marginal_efficiency = spend_increase / delta = 20.0 / (-40.0) = -0.5
-        result = AnalysisService._build_spend_scenario(
+        result = SpendScenarioFormatter.build(
             model_id="m1",
             channel="search",
             channel_type="paid_media",
@@ -564,7 +570,7 @@ class TestBuildSpendScenario:
                 "efficiency_at_new",
             }
         )
-        result = AnalysisService._build_spend_scenario(
+        result = SpendScenarioFormatter.build(
             model_id="test-model",
             channel="search",
             channel_type="paid_media",
@@ -863,3 +869,10 @@ async def test_funnel_breakdown_reports_the_filters_it_does_not_read():
         "exp", "channel_breakdown", {"use_kpi": True, "include_non_paid": True}
     )
     assert set(breakdown["ignored_filters"]) == {"include_non_paid"}
+
+
+async def test_analysis_service_without_discovery_omits_catalog_entry():
+    runner = FakeRunner()
+    service = AnalysisService(runner=runner)
+    await service.get_model_fit("m1", None)
+    assert runner.catalog_entries == [None]

@@ -1,22 +1,33 @@
-"""Shared optimization worker: runs one optimization and writes it to the registry."""
+"""Worker subprocess entrypoints for analysis loops and optimization runs."""
 
 from __future__ import annotations
 
+import importlib
 import os
+import resource
 import sys
 import threading
 import traceback
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, ClassVar, TextIO
+
+import orjson
 
 from google_meridian_mcp_server.bootstrap import build_provider
-from google_meridian_mcp_server.domain.models import RuntimeConfig
+from google_meridian_mcp_server.domain.models import (
+    RuntimeConfig,
+    deserialize_catalog_entry,
+)
 from google_meridian_mcp_server.domain.optimization import (
     OptimizationRunState,
     RunPhase,
     RunStatus,
 )
-from google_meridian_mcp_server.execution.base_subprocess import MERIDIAN_BACKEND
+from google_meridian_mcp_server.execution.base_subprocess import (
+    MERIDIAN_BACKEND,
+    orjson_dumps_bytes,
+    orjson_loads_bytes,
+)
 from google_meridian_mcp_server.meridian.catalog import ModelCatalog
 from google_meridian_mcp_server.persistence.cache import (
     DiscoveryCache,
@@ -42,7 +53,11 @@ def build_worker_catalog(cfg: RuntimeConfig) -> ModelCatalog:
     provider = build_provider(cfg)
     discovery = DiscoveryCache(provider)
     materialization = MaterializationCache(provider, cfg.model_cache_root)
-    return ModelCatalog(discovery, materialization)
+    return ModelCatalog(
+        discovery,
+        materialization,
+        max_loaded_models=cfg.worker_max_loaded_models,
+    )
 
 
 def _is_orphaned(original_ppid: int, current_ppid: int) -> bool:
@@ -100,66 +115,178 @@ def _start_parent_death_guard(poll_interval: float = 2.0) -> threading.Thread:
     return thread
 
 
+class AnalysisWorkerLoop:
+    """Encapsulates worker-side analysis execution, orjson IPC, and pool loop."""
+
+    PREIMPORT_MODULES: ClassVar[tuple[str, ...]] = (
+        "meridian.schema.serde.meridian_serde",
+        "meridian.analysis.analyzer",
+        "meridian.analysis.visualizer",
+        "meridian.analysis.optimizer",
+        "google_meridian_mcp_server.meridian.full_funnel.analyzer",
+        "google_meridian_mcp_server.execution.analysis_ops",
+    )
+
+    def __init__(self, catalog: Any, *, preimport_meridian: bool = True) -> None:
+        self._catalog = catalog
+        self._preimport_meridian = preimport_meridian
+
+    @staticmethod
+    def current_rss_mib() -> int:
+        """Return current process resident set size in MiB."""
+        try:
+            with open("/proc/self/statm", encoding="utf-8") as f:
+                pages = int(f.read().split()[1])
+            return (pages * os.sysconf("SC_PAGE_SIZE")) // (1024 * 1024)
+        except (FileNotFoundError, OSError, ValueError, IndexError):
+            maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+            return int(maxrss // divisor)
+
+    @staticmethod
+    def redirect_stdio_to_log(log_path: str) -> TextIO:
+        """Detach FD 1 as the JSON protocol channel and redirect stdio to log_path."""
+        sys.stdout.flush()
+        sys.stderr.flush()
+        proto_fd = os.dup(1)
+        proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+
+        parent_dir = os.path.dirname(log_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+        os.dup2(log_file.fileno(), 1)
+        os.dup2(log_file.fileno(), 2)
+        sys.stdout = log_file
+        sys.stderr = log_file
+        return proto_out
+
+    def _preimport_modules(self) -> None:
+        for module_name in self.PREIMPORT_MODULES:
+            importlib.import_module(module_name)
+
+    def run_one(self, request_path: str, response_path: str) -> int:
+        from google_meridian_mcp_server.domain.errors import MeridianMcpError
+        from google_meridian_mcp_server.execution import analysis_ops
+
+        with open(request_path, "rb") as f:
+            req = orjson_loads_bytes(f.read())
+
+        raw_entry = req.get("catalog_entry")
+        entry = deserialize_catalog_entry(raw_entry) if raw_entry is not None else None
+
+        rc = 0
+        try:
+            result = analysis_ops.run_operation(
+                self._catalog,
+                req["operation"],
+                req["model_id"],
+                req["params"],
+                entry=entry,
+            )
+            payload: dict[str, Any] = {"ok": True, "result": result}
+        except MeridianMcpError as err:
+            payload = {"ok": False, "error": err.to_payload()}  # normal outcome -> rc 0
+        except Exception as exc:  # noqa: BLE001 - worker boundary
+            traceback.print_exc()  # child log only
+            payload = {
+                "ok": False,
+                "error": {
+                    "error_code": "internal_error",
+                    "message": type(exc).__name__,
+                    "details": {},
+                },
+            }
+            rc = 1
+
+        tmp = response_path + ".tmp"
+        try:
+            body = orjson_dumps_bytes(payload)
+            with open(tmp, "wb") as f:
+                f.write(body)
+        except Exception as exc:  # noqa: BLE001 - serialization must never leave "no response"
+            # orjson_dumps_bytes raised (e.g. an unserializable object type):
+            # fall back to a minimal, ALWAYS-serializable payload so the caller
+            # sees a clean internal_error, not a misleading "worker_failed: no
+            # response". Normalize orjson.JSONEncodeError -> "TypeError" to
+            # preserve F7 wire parity.
+            traceback.print_exc()  # child log only
+            err_name = (
+                "TypeError"
+                if isinstance(exc, orjson.JSONEncodeError)
+                else type(exc).__name__
+            )
+            fallback = {
+                "ok": False,
+                "error": {
+                    "error_code": "internal_error",
+                    "message": err_name,
+                    "details": {},
+                },
+            }
+            with open(tmp, "wb") as f:
+                f.write(orjson_dumps_bytes(fallback))
+            rc = 1
+        os.replace(tmp, response_path)
+        return rc
+
+    def run_forever(self, stdin: TextIO, proto_out: TextIO) -> int:
+        """Serve analysis requests over a 1-line JSON control pipe until EOF."""
+        if self._preimport_meridian:
+            self._preimport_modules()
+
+        boot = {
+            "ready": True,
+            "pid": os.getpid(),
+            "rss_mib": self.current_rss_mib(),
+        }
+        proto_out.write(orjson_dumps_bytes(boot).decode("utf-8") + "\n")
+        proto_out.flush()
+
+        for raw_line in stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            msg = orjson_loads_bytes(line.encode("utf-8"))
+            rc = self.run_one(msg["req"], msg["resp"])
+            reply = {
+                "ok": True,
+                "rc": rc,
+                "rss_mib": self.current_rss_mib(),
+                "models": self._catalog.loaded_model_ids(),
+            }
+            proto_out.write(orjson_dumps_bytes(reply).decode("utf-8") + "\n")
+            proto_out.flush()
+        return 0
+
+
+def _current_rss_mib() -> int:
+    """Return current process resident set size in MiB."""
+    return AnalysisWorkerLoop.current_rss_mib()
+
+
+def _redirect_stdio_to_log(log_path: str) -> TextIO:
+    """Detach FD 1 as the JSON protocol channel and redirect stdio to log_path."""
+    return AnalysisWorkerLoop.redirect_stdio_to_log(log_path)
+
+
 def run_analysis(request_path: str, response_path: str, *, catalog: Any) -> int:
-    import json
-    import traceback
+    return AnalysisWorkerLoop(catalog, preimport_meridian=False).run_one(
+        request_path, response_path
+    )
 
-    from google_meridian_mcp_server.domain.errors import MeridianMcpError
-    from google_meridian_mcp_server.execution import analysis_ops
 
-    with open(request_path, encoding="utf-8") as f:
-        req = json.load(f)
-
-    rc = 0
-    try:
-        result = analysis_ops.run_operation(
-            catalog, req["operation"], req["model_id"], req["params"]
-        )
-        payload: dict[str, Any] = {"ok": True, "result": result}
-    except MeridianMcpError as err:
-        payload = {"ok": False, "error": err.to_payload()}  # normal outcome -> rc 0
-    except Exception as exc:  # noqa: BLE001 - worker boundary
-        traceback.print_exc()  # child log only
-        payload = {
-            "ok": False,
-            "error": {
-                "error_code": "internal_error",
-                "message": type(exc).__name__,
-                "details": {},
-            },
-        }
-        rc = 1
-
-    tmp = response_path + ".tmp"
-    try:
-        payload = analysis_ops.sanitize_nan(
-            payload
-        )  # whole payload, incl. error details
-        body = json.dumps(
-            payload, separators=(",", ":"), allow_nan=False, ensure_ascii=False
-        )
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(body)
-    except Exception as exc:  # noqa: BLE001 - serialization must never leave "no response"
-        # sanitize_nan/json.dump raised (e.g. an object type sanitize_nan
-        # doesn't know about yet): fall back to a minimal, ALWAYS-serializable
-        # payload so the caller sees a clean internal_error, not a misleading
-        # "worker_failed: no response" (which would look like the worker never
-        # ran at all, rather than that it ran and failed to report back).
-        traceback.print_exc()  # child log only
-        fallback = {
-            "ok": False,
-            "error": {
-                "error_code": "internal_error",
-                "message": type(exc).__name__,
-                "details": {},
-            },
-        }
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(fallback, f, allow_nan=False)
-        rc = 1
-    os.replace(tmp, response_path)
-    return rc
+def run_analysis_loop(
+    stdin: TextIO,
+    proto_out: TextIO,
+    *,
+    catalog: Any,
+    preimport_meridian: bool = True,
+) -> int:
+    """Serve analysis requests over a 1-line JSON control pipe until EOF."""
+    return AnalysisWorkerLoop(
+        catalog, preimport_meridian=preimport_meridian
+    ).run_forever(stdin, proto_out)
 
 
 def _headline(result: dict[str, Any]) -> str:
@@ -280,14 +407,102 @@ def run_worker(
         beat.join()
 
 
+class OptimizationWorkerLoop:
+    """Serve optimization runs over a 1-line JSON control pipe until EOF."""
+
+    def __init__(
+        self,
+        catalog: Any,
+        registry: OptimizationRunRegistry,
+        *,
+        preimport_meridian: bool = True,
+    ) -> None:
+        self._catalog = catalog
+        self._registry = registry
+        self._preimport_meridian = preimport_meridian
+
+    def _preimport_modules(self) -> None:
+        for module_name in AnalysisWorkerLoop.PREIMPORT_MODULES:
+            importlib.import_module(module_name)
+
+    def run_forever(self, stdin: TextIO, proto_out: TextIO) -> int:
+        """Serve optimization runs over a 1-line JSON control pipe until EOF."""
+        if self._preimport_meridian:
+            self._preimport_modules()
+
+        boot = {
+            "ready": True,
+            "pid": os.getpid(),
+            "rss_mib": AnalysisWorkerLoop.current_rss_mib(),
+        }
+        proto_out.write(orjson_dumps_bytes(boot).decode("utf-8") + "\n")
+        proto_out.flush()
+
+        for raw_line in stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            msg = orjson_loads_bytes(line.encode("utf-8"))
+            run_id = msg["run_id"]
+            try:
+                invalidate = getattr(self._catalog, "invalidate_discovery", None)
+                if callable(invalidate):
+                    invalidate()
+                rc = run_worker(
+                    run_id,
+                    registry=self._registry,
+                    catalog=self._catalog,
+                )
+            except Exception:  # noqa: BLE001 - worker boundary
+                traceback.print_exc()
+                rc = 1
+            reply = {
+                "ok": True,
+                "rc": rc,
+                "rss_mib": AnalysisWorkerLoop.current_rss_mib(),
+                "models": self._catalog.loaded_model_ids(),
+            }
+            proto_out.write(orjson_dumps_bytes(reply).decode("utf-8") + "\n")
+            proto_out.flush()
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv or sys.argv
-    if argv[1:2] == ["analysis"]:
-        _start_parent_death_guard()
-        os.environ["MERIDIAN_BACKEND"] = MERIDIAN_BACKEND  # before any meridian import
-        os.environ["MERIDIAN_ENABLE_JAX_X64"] = "true"
-        from google_meridian_mcp_server.config import load_config
+    _start_parent_death_guard()
+    # Set before any meridian import (build_worker_catalog / preimport_meridian).
+    os.environ["MERIDIAN_BACKEND"] = MERIDIAN_BACKEND
+    os.environ["MERIDIAN_ENABLE_JAX_X64"] = "true"
 
+    from google_meridian_mcp_server.config import load_config
+
+    mode = argv[1:2]
+    if mode == ["optimization-pool"]:
+        # Redirect stdio BEFORE load_config / build_worker_catalog / build_registry
+        # so startup logs never pollute the FD 1 JSON protocol channel.
+        proto_out = _redirect_stdio_to_log(argv[2])
+        from google_meridian_mcp_server.bootstrap import build_registry
+
+        cfg = load_config()
+        return OptimizationWorkerLoop(
+            build_worker_catalog(cfg),
+            build_registry(cfg),
+            preimport_meridian=True,
+        ).run_forever(sys.stdin, proto_out)
+
+    if mode == ["analysis-pool"]:
+        # Redirect stdio BEFORE load_config / build_worker_catalog so startup
+        # logs never pollute the FD 1 JSON protocol channel.
+        proto_out = _redirect_stdio_to_log(argv[2])
+        cfg = load_config()
+        return run_analysis_loop(
+            sys.stdin,
+            proto_out,
+            catalog=build_worker_catalog(cfg),
+            preimport_meridian=True,
+        )
+
+    if mode == ["analysis"]:
         cfg = load_config()
         return run_analysis(
             argv[2],
@@ -295,14 +510,8 @@ def main(argv: list[str] | None = None) -> int:
             catalog=build_worker_catalog(cfg),
         )
 
-    _start_parent_death_guard()
     run_id = os.environ["OPTIMIZATION_RUN_ID"]
-    # Set before importing meridian (build_worker_catalog does).
-    os.environ["MERIDIAN_BACKEND"] = MERIDIAN_BACKEND
-    os.environ["MERIDIAN_ENABLE_JAX_X64"] = "true"
-
     from google_meridian_mcp_server.bootstrap import build_registry
-    from google_meridian_mcp_server.config import load_config
 
     cfg = load_config()
     return run_worker(

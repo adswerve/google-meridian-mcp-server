@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from google.api_core.exceptions import PreconditionFailed
+from google.api_core.exceptions import NotFound, PreconditionFailed
 
 
 class FakeBlob:
@@ -17,23 +17,37 @@ class FakeBlob:
         return entry[1] if entry else None
 
     def exists(self):
+        self._counters["__exists__"] = self._counters.get("__exists__", 0) + 1
         return self.name in self._store
 
-    def upload_from_string(self, text, *, if_generation_match=None, **_):
+    def reload(self):
+        if self.name not in self._store:
+            raise NotFound(self.name)
+
+    def upload_from_string(self, data: str | bytes, *, if_generation_match=None, **_):
         cur = self._store.get(self.name)
         cur_gen = cur[1] if cur else 0
         if if_generation_match is not None and if_generation_match != cur_gen:
             raise PreconditionFailed(self.name)
-        self._store[self.name] = (text, cur_gen + 1)
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        self._store[self.name] = (raw, cur_gen + 1)
 
-    def download_as_text(self):
-        self._counters[self.name.rsplit("/", 1)[-1]] = (
-            self._counters.get(self.name.rsplit("/", 1)[-1], 0) + 1
-        )
-        return self._store[self.name][0]
+    def download_as_bytes(self) -> bytes:
+        basename = self.name.rsplit("/", 1)[-1]
+        self._counters[basename] = self._counters.get(basename, 0) + 1
+        entry = self._store.get(self.name)
+        if entry is None:
+            raise NotFound(self.name)
+        payload = entry[0]
+        return payload.encode("utf-8") if isinstance(payload, str) else payload
+
+    def download_as_text(self) -> str:
+        return self.download_as_bytes().decode("utf-8")
 
     def delete(self):
-        self._store.pop(self.name, None)
+        if self.name not in self._store:
+            raise NotFound(self.name)
+        del self._store[self.name]
 
 
 class FakeBucket:
@@ -60,3 +74,6 @@ class FakeGcsClient:
 
     def reads_of(self, basename: str) -> int:
         return self._counters.get(basename, 0)
+
+    def exists_calls(self) -> int:
+        return self._counters.get("__exists__", 0)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -345,3 +346,44 @@ def test_build_cache_path_rejects_traversal(tmp_path):
             build_cache_path(tmp_path, bad)
     good = build_cache_path(tmp_path, "exp/model.binpb")
     assert good == tmp_path / "exp" / "model.binpb"
+
+
+def test_result_json_written_compact_orjson_and_reads_legacy_pretty_json(tmp_path):
+    reg = LocalOptimizationRunRegistry(str(tmp_path))
+    reg.create(_run(run_id="m-compact"))
+    reg.write_state(
+        OptimizationRunState(run_id="m-compact", status=RunStatus.COMPLETED)
+    )
+
+    payload = {
+        "outcome_mode": "revenue",
+        "label": "München café — €100",
+        "nested": {"channels": ["Search", "TV"], "spend": [10.5, 20.25]},
+    }
+    reg.write_result("m-compact", payload)
+
+    result_path = tmp_path / "runs" / "m-compact" / "result.json"
+    raw_bytes = result_path.read_bytes()
+    assert b"\n  " not in raw_bytes
+    assert b"\n" not in raw_bytes
+    assert reg.get_result("m-compact") == payload
+
+    # Backward compatibility: pre-upgrade pretty-printed UTF-8 result.json parses cleanly.
+    legacy_payload = {
+        "outcome_mode": "kpi",
+        "label": "Zürich résumé 日本語",
+        "summary": {"total_spend": 42000.0},
+    }
+    result_path.write_text(
+        json.dumps(legacy_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    assert reg.get_result("m-compact") == legacy_payload
+
+    # Missing result / missing run error mapping still holds when checking result.json first.
+    reg.create(_run(run_id="m-queued"))
+    with pytest.raises(ResultNotReadyError) as exc_info:
+        reg.get_result("m-queued")
+    assert exc_info.value.details["status"] == "queued"
+
+    with pytest.raises(RunNotFoundError):
+        reg.get_result("does-not-exist")

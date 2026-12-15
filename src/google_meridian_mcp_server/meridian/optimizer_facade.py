@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -12,6 +13,7 @@ from google_meridian_mcp_server.domain.optimization import (
     to_optimize_kwargs,
 )
 from google_meridian_mcp_server.meridian.interrogator import MeridianInterrogator
+from google_meridian_mcp_server.meridian.loaded_model import LoadedModel
 
 
 def _best_effort(fn):
@@ -40,6 +42,18 @@ class OptimizerFacade(MeridianInterrogator):
 
     objective_purpose = "optimization"
 
+    def __init__(
+        self,
+        loaded_model: LoadedModel | Any,
+        mediators: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(loaded_model, mediators)
+        self._engine = (
+            loaded_model.optimization_engine
+            if isinstance(loaded_model, LoadedModel)
+            else None
+        )
+
     def channel_order(self) -> list[str]:
         inputs = self.get_data_inputs()
         return list(inputs["media"]) + list(inputs["rf_media"])
@@ -55,20 +69,25 @@ class OptimizerFacade(MeridianInterrogator):
         from meridian.analysis import optimizer as optimizer_mod
 
         use_kpi = self.resolve_use_kpi(config)
-        if self.is_full_funnel:
-            opt = optimizer_mod.BudgetOptimizer(
-                self._mmm, analyzer=self._get_analyzer()
-            )
-        else:
-            opt = optimizer_mod.BudgetOptimizer(self._mmm)
+        opt = optimizer_mod.BudgetOptimizer(self._mmm, analyzer=self._get_analyzer())
         kwargs = build_kwargs(config, opt, use_kpi)
         assumptions = kwargs.pop("_assumptions", None)
-        results = opt.optimize(**kwargs)
-        curves = (
-            _best_effort(lambda: results.get_response_curves())
-            if enrich_curves
-            else None
-        )
+        engine = getattr(self, "_engine", None)
+        if (
+            engine is not None
+            and getattr(optimizer_mod.BudgetOptimizer, "__module__", "")
+            == "meridian.analysis.optimizer"
+        ):
+            out = engine.run(kwargs, enrich_curves=enrich_curves)
+            results: Any = out
+            curves = out.response_curves
+        else:
+            results = opt.optimize(**kwargs)
+            curves = (
+                _best_effort(lambda: results.get_response_curves())
+                if enrich_curves
+                else None
+            )
         direct = None
         if self.is_full_funnel:
             direct = {
@@ -117,7 +136,7 @@ class OptimizerFacade(MeridianInterrogator):
             end_date=kwargs.get("end_date"),
             new_data=new_data,
         )
-        plain = optimizer_mod.BudgetOptimizer(self._mmm)
+        plain = optimizer_mod.BudgetOptimizer(self._mmm, analyzer=direct_analyzer)
         media, reach, frequency = plain._get_incremental_outcome_tensors(
             results.optimization_grid.historical_spend,
             np.asarray(spend_ds["spend"].values, dtype=float),

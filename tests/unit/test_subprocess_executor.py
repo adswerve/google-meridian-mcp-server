@@ -1,4 +1,6 @@
 import asyncio
+import io
+import json
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -299,16 +301,31 @@ def test_reap_after_deleted_run_does_not_raise(tmp_path):
 
 def test_subprocess_executor_builds_worker_command(tmp_path, monkeypatch):
     reg = LocalOptimizationRunRegistry(str(tmp_path))
-    captured = {}
+    captured: dict = {}
+
+    class _Stdin(io.BytesIO):
+        def close(self):
+            captured["stdin_bytes"] = self.getvalue()
+            super().close()
 
     class _Popen:
+        pid = 4321
+
         def __init__(self, cmd, env=None, **kwargs):
             captured["cmd"] = cmd
             captured["env"] = env
             captured.update(kwargs)
+            self.stdin = _Stdin()
+            self.stdout = io.BytesIO(
+                b'{"ready":true,"pid":4321,"rss_mib":10}\n'
+                b'{"ok":true,"rc":0,"rss_mib":10,"models":["m"]}\n'
+            )
 
         def poll(self):
-            return None
+            return 0 if self.stdin.closed else None
+
+        def wait(self, timeout=None):
+            return 0
 
     monkeypatch.setattr(subprocess, "Popen", _Popen)
     ex = AsyncSubprocessExecutor(
@@ -317,25 +334,58 @@ def test_subprocess_executor_builds_worker_command(tmp_path, monkeypatch):
         heartbeat_stale_seconds=60,
         log_root=tmp_path / "logs",
     )
-    reg.create(_run("a"))
-    ex.submit(_run("a"))
-    assert "google_meridian_mcp_server.execution.worker" in captured["cmd"]
-    assert captured["env"]["OPTIMIZATION_RUN_ID"] == "a"
-    # MERIDIAN_BACKEND comes from the module constant in base_subprocess.py,
-    # not a per-executor parameter.
-    assert captured["env"]["MERIDIAN_BACKEND"] == "jax"
+    monkeypatch.setattr(ex, "kill_group", lambda pid: None)
+    try:
+        reg.create(_run("a"))
+        ex.submit(_run("a"))
+        assert "google_meridian_mcp_server.execution.worker" in captured["cmd"]
+        assert "optimization-pool" in captured["cmd"]
+        assert captured["stdin"] is subprocess.PIPE
+        assert captured["stdout"] is subprocess.PIPE
+        assert captured["stderr"] is not None
+        assert captured["start_new_session"] is True
+        # MERIDIAN_BACKEND comes from the module constant in base_subprocess.py,
+        # not a per-executor parameter.
+        assert captured["env"]["MERIDIAN_BACKEND"] == "jax"
+        handle = ex._handles["a"]
+        raw = (
+            captured["stdin_bytes"]
+            if "stdin_bytes" in captured
+            else handle.slot.proc.stdin.getvalue()
+        )
+        assert json.loads(raw.decode("utf-8").strip()) == {"run_id": "a"}
+    finally:
+        ex.shutdown()
 
 
 def test_launch_redirects_and_new_session(monkeypatch, tmp_path):
     reg = LocalOptimizationRunRegistry(str(tmp_path))
-    captured = {}
+    captured: dict = {}
+
+    class _Stdin(io.BytesIO):
+        def close(self):
+            captured["stdin_bytes"] = self.getvalue()
+            super().close()
+
+    class _P:
+        pid = 4321
+
+        def __init__(self):
+            self.stdin = _Stdin()
+            self.stdout = io.BytesIO(
+                b'{"ready":true,"pid":4321,"rss_mib":10}\n'
+                b'{"ok":true,"rc":0,"rss_mib":10,"models":["m"]}\n'
+            )
+
+        def poll(self):
+            return 0 if self.stdin.closed else None
+
+        def wait(self, timeout=None):
+            return 0
 
     def fake_popen(argv, **kwargs):
+        captured["argv"] = argv
         captured.update(kwargs)
-
-        class _P:
-            pid = 4321
-
         return _P()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
@@ -345,9 +395,22 @@ def test_launch_redirects_and_new_session(monkeypatch, tmp_path):
         heartbeat_stale_seconds=60,
         log_root=tmp_path,
     )
-    ex._launch(_run("r1"))
-    assert captured["start_new_session"] is True
-    assert captured["stdout"] is not None
+    monkeypatch.setattr(ex, "kill_group", lambda pid: None)
+    try:
+        handle = ex._launch(_run("r1"))
+        assert "optimization-pool" in captured["argv"]
+        assert captured["start_new_session"] is True
+        assert captured["stdin"] is subprocess.PIPE
+        assert captured["stdout"] is subprocess.PIPE
+        assert captured["stderr"] is not None
+        raw = (
+            captured["stdin_bytes"]
+            if "stdin_bytes" in captured
+            else handle.slot.proc.stdin.getvalue()
+        )
+        assert json.loads(raw.decode("utf-8").strip()) == {"run_id": "r1"}
+    finally:
+        ex.shutdown()
 
 
 class _FakeLocalExecutor(AsyncSubprocessExecutor):

@@ -7,7 +7,13 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 
 
 class Transport(str, Enum):
@@ -73,6 +79,7 @@ class RuntimeConfig(BaseModel):
     # only advances inside pump(), so this is what drains a run queued past
     # optimization_max_parallel on an instance nothing else is calling.
     optimization_poll_interval_seconds: float = 30.0
+    optimization_worker_idle_ttl_seconds: float = 600.0
     cloud_run_project: str | None = None
     cloud_run_region: str | None = None
     cloud_run_job_cpu: str | None = None
@@ -80,6 +87,11 @@ class RuntimeConfig(BaseModel):
 
     # Analysis subprocess runner
     analysis_worker_timeout: float = 300.0
+    analysis_pool_size: int = 2
+    worker_max_loaded_models: int = 3
+    worker_max_calls: int = 100
+    worker_max_rss_mib: int = 2048
+    analysis_pool_prewarm: bool = True
 
     @field_validator("transport")
     @classmethod
@@ -126,6 +138,16 @@ class RuntimeConfig(BaseModel):
             raise ValueError("OPTIMIZATION_MAX_PARALLEL must be positive")
         if self.optimization_poll_interval_seconds <= 0:
             raise ValueError("OPTIMIZATION_POLL_INTERVAL_SECONDS must be positive")
+        if self.optimization_worker_idle_ttl_seconds <= 0:
+            raise ValueError("OPTIMIZATION_WORKER_IDLE_TTL_SECONDS must be positive")
+        for value, env_name in (
+            (self.analysis_pool_size, "ANALYSIS_POOL_SIZE"),
+            (self.worker_max_loaded_models, "WORKER_MAX_LOADED_MODELS"),
+            (self.worker_max_calls, "WORKER_MAX_CALLS"),
+            (self.worker_max_rss_mib, "WORKER_MAX_RSS_MIB"),
+        ):
+            if value <= 0:
+                raise ValueError(f"{env_name} must be positive")
 
         if self.optimization_tier != OptimizationMode.LOCAL.value:
             if self.persistence_backend != PersistenceBackend.GCS.value:
@@ -184,3 +206,18 @@ class ModelCatalogEntry:
     metadata: dict[str, Any] = field(default_factory=dict)
     mediators: tuple[MediatorFile, ...] = ()
     model_version: str | None = None
+
+
+_CATALOG_ENTRY_ADAPTER = TypeAdapter(ModelCatalogEntry)
+
+
+def serialize_catalog_entry(entry: ModelCatalogEntry) -> dict[str, Any]:
+    """Serialize a ModelCatalogEntry into a JSON-safe stdlib dictionary."""
+    return _CATALOG_ENTRY_ADAPTER.dump_python(entry, mode="json")
+
+
+def deserialize_catalog_entry(raw: dict[str, Any]) -> ModelCatalogEntry:
+    """Reconstruct a ModelCatalogEntry from a serialized dictionary."""
+    if "metadata" in raw and raw["metadata"] is None:
+        raw = {**raw, "metadata": {}}
+    return _CATALOG_ENTRY_ADAPTER.validate_python(raw)

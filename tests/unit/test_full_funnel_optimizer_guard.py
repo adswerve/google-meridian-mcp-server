@@ -1,4 +1,4 @@
-"""The post-hoc split relies on two Meridian private APIs; pin them on 2.1.x."""
+"""The post-hoc split relies on two Meridian private APIs; pin them on 2.2.x."""
 
 import dataclasses
 import inspect
@@ -8,7 +8,7 @@ from meridian.analysis import optimizer
 
 
 def test_private_optimizer_apis_are_unchanged():
-    assert meridian.__version__.startswith("2.1."), (
+    assert meridian.__version__.startswith("2.2."), (
         "Re-check OptimizerFacade._direct_incremental against "
         "BudgetOptimizer._create_budget_dataset, then update this guard."
     )

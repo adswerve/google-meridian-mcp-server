@@ -21,6 +21,17 @@ from google_meridian_mcp_server.domain.errors import (
     InvalidOutputTypeError,
 )
 from google_meridian_mcp_server.domain.filters import (
+    CHANNEL_SUMMARY_TYPE_ORDER,
+    CHANNEL_SUMMARY_TYPES,
+    CONTRIBUTION_TYPE_ORDER,
+    CONTRIBUTION_TYPES,
+    FUNNEL_BREAKDOWN_TYPE_ORDER,
+    FUNNEL_BREAKDOWN_TYPES,
+    RESPONSE_CURVE_TYPE_ORDER,
+    RESPONSE_CURVE_TYPES,
+    RESPONSE_DYNAMICS_TYPE_ORDER,
+    RESPONSE_DYNAMICS_TYPES,
+    REVENUE_ONLY_CHANNEL_SUMMARY_TYPES,
     TRAINING_DATASETS,
     AnalysisFilters,
     normalize_filters,
@@ -31,29 +42,6 @@ from google_meridian_mcp_server.services.model_catalog_service import (
 )
 
 log = logging.getLogger(__name__)
-
-CHANNEL_SUMMARY_TYPE_ORDER = (
-    "baseline_summary_metrics",
-    "paid_summary_metrics",
-    "roi",
-    "cpik",
-    "marginal_roi",
-    "marginal_cpik",
-)
-CHANNEL_SUMMARY_TYPES = frozenset(CHANNEL_SUMMARY_TYPE_ORDER)
-REVENUE_ONLY_CHANNEL_SUMMARY_TYPES = frozenset({"roi", "marginal_roi"})
-
-CONTRIBUTION_TYPE_ORDER = ("contribution_metrics", "contribution_metrics_by_time")
-CONTRIBUTION_TYPES = frozenset(CONTRIBUTION_TYPE_ORDER)
-
-RESPONSE_DYNAMICS_TYPE_ORDER = ("adstock_decay", "alpha_summary")
-RESPONSE_DYNAMICS_TYPES = frozenset(RESPONSE_DYNAMICS_TYPE_ORDER)
-
-RESPONSE_CURVE_TYPE_ORDER = ("response_curves", "response_curve_summary")
-RESPONSE_CURVE_TYPES = frozenset(RESPONSE_CURVE_TYPE_ORDER)
-
-FUNNEL_BREAKDOWN_TYPE_ORDER = ("channel_breakdown", "mediator_lift")
-FUNNEL_BREAKDOWN_TYPES = frozenset(FUNNEL_BREAKDOWN_TYPE_ORDER)
 
 
 class AnalysisService:
@@ -96,57 +84,6 @@ class AnalysisService:
         return params, ignored
 
     @staticmethod
-    def _build_result(
-        *,
-        model_id: str,
-        rows: list[dict[str, Any]],
-        dataset: str | None = None,
-        datasets: list[str] | None = None,
-        output_type: str | None = None,
-    ) -> dict[str, Any]:
-        columns = AnalysisService._ordered_columns(rows)
-        result: dict[str, Any] = {"model_id": model_id}
-        if output_type is not None:
-            result["output_type"] = output_type
-        if dataset is not None:
-            result["dataset"] = dataset
-        if datasets is not None:
-            result["datasets"] = datasets
-        result["columns"] = columns
-        result["rows"] = [
-            [AnalysisService._round_measure(row.get(column)) for column in columns]
-            for row in rows
-        ]
-        result["row_count"] = len(rows)
-        return result
-
-    @staticmethod
-    def _round_measure(value: Any) -> Any:
-        # Cells are scalars by the time they reach here (dataset_mapper
-        # normalizes measures to scalars), so rounding is intentionally
-        # shallow: bools and ints pass through, floats round to 6 sig figs.
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, float):
-            return float(f"{value:.6g}")
-        return value
-
-    @staticmethod
-    def _safe_ratio(numerator: float, denominator: float) -> float | None:
-        if not denominator:
-            return None
-        return numerator / denominator
-
-    @staticmethod
-    def _ordered_columns(rows: list[dict[str, Any]]) -> list[str]:
-        columns: list[str] = []
-        for row in rows:
-            for column in row:
-                if column not in columns:
-                    columns.append(column)
-        return columns
-
-    @staticmethod
     def _normalize_dataset_selection(
         model_id: str, dataset: str | Sequence[str]
     ) -> list[str]:
@@ -184,6 +121,7 @@ class AnalysisService:
         literal directly.
         """
         cache_params = params
+        entry = None
         if self._discovery is not None:
             entry = await lookup_catalog_entry(self._discovery, model_id)
             # Cache key only -- the worker never needs the version.
@@ -194,7 +132,10 @@ class AnalysisService:
                 log.debug("Cache hit: %s / %s", name, model_id)
                 return hit
 
-        result = await self._runner.run(name, model_id, params)
+        if entry is not None:
+            result = await self._runner.run(name, model_id, params, catalog_entry=entry)
+        else:
+            result = await self._runner.run(name, model_id, params)
 
         if self._cache:
             self._cache.put(name, model_id, cache_params, result)
@@ -383,59 +324,3 @@ class AnalysisService:
         )
         result = await self._cached(key[0], model_id, params)
         return insert_note(result, key, ignored)
-
-    @staticmethod
-    def _build_spend_scenario(
-        *,
-        model_id: str,
-        channel: str,
-        channel_type: str,
-        outcome_mode: str,
-        base_spend: float,
-        spend_increase: float,
-        new_spend: float,
-        base_outcome: dict[str, Any],
-        new_outcome: dict[str, Any],
-    ) -> dict[str, Any]:
-        b = base_outcome["mean"]
-        n = new_outcome["mean"]
-        delta = n - b
-        if outcome_mode == "revenue":
-            efficiency = AnalysisService._safe_ratio(b, base_spend)
-            marginal_efficiency = AnalysisService._safe_ratio(delta, spend_increase)
-            efficiency_at_new = AnalysisService._safe_ratio(n, new_spend)
-        else:
-            efficiency = AnalysisService._safe_ratio(base_spend, b)
-            marginal_efficiency = AnalysisService._safe_ratio(spend_increase, delta)
-            efficiency_at_new = AnalysisService._safe_ratio(new_spend, n)
-
-        summary = {
-            "model_id": model_id,
-            "channel": channel,
-            "channel_type": channel_type,
-            "outcome_mode": outcome_mode,
-            "base_spend": base_spend,
-            "spend_increase": spend_increase,
-            "new_spend": new_spend,
-            "spend_increase_pct": AnalysisService._safe_ratio(
-                100.0 * spend_increase, base_spend
-            ),
-            "base_outcome": base_outcome,
-            "new_outcome": new_outcome,
-            "expected_outcome_increase": delta,
-            "expected_outcome_increase_pct": AnalysisService._safe_ratio(
-                100.0 * delta, b
-            ),
-            "efficiency": efficiency,
-            "marginal_efficiency": marginal_efficiency,
-            "efficiency_at_new": efficiency_at_new,
-        }
-        return {
-            key: AnalysisService._round_value(value) for key, value in summary.items()
-        }
-
-    @classmethod
-    def _round_value(cls, value: Any) -> Any:
-        if isinstance(value, dict):
-            return {key: cls._round_value(inner) for key, inner in value.items()}
-        return cls._round_measure(value)

@@ -90,3 +90,104 @@ def test_child_env_forces_jax_and_x64_regardless_of_ambient_environment(monkeypa
     assert MERIDIAN_BACKEND == "jax"
     assert env["MERIDIAN_BACKEND"] == "jax"
     assert env["MERIDIAN_ENABLE_JAX_X64"] == "true"
+
+
+def test_child_env_sets_jax_and_blas_thread_defaults_without_clobbering_operator_env(
+    monkeypatch,
+):
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "XLA_FLAGS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    env = BaseSubprocessExecutor().child_env()
+    assert env["OMP_NUM_THREADS"] == "2"
+    assert env["OPENBLAS_NUM_THREADS"] == "2"
+    assert env["MKL_NUM_THREADS"] == "2"
+    assert (
+        env["XLA_FLAGS"]
+        == "--xla_cpu_multi_thread_eigen=true intra_op_parallelism_threads=2"
+    )
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    monkeypatch.setenv("XLA_FLAGS", "--custom")
+    preserved = BaseSubprocessExecutor().child_env()
+    assert preserved["OMP_NUM_THREADS"] == "4"
+    assert preserved["XLA_FLAGS"] == "--custom"
+
+
+def test_child_env_sets_jax_cache_defaults_and_respects_operator_override(
+    monkeypatch, tmp_path
+):
+    monkeypatch.delenv("JAX_COMPILATION_CACHE_DIR", raising=False)
+    monkeypatch.delenv("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", raising=False)
+
+    env = BaseSubprocessExecutor().child_env()
+    assert env["JAX_COMPILATION_CACHE_DIR"] == "/tmp/jax-cache"
+    assert env["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] == "0"
+    assert os.path.isdir("/tmp/jax-cache")
+
+    custom_dir = str(tmp_path / "custom-jax-cache")
+    monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", custom_dir)
+    monkeypatch.setenv("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "5")
+    overridden = BaseSubprocessExecutor().child_env()
+    assert overridden["JAX_COMPILATION_CACHE_DIR"] == custom_dir
+    assert overridden["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] == "5"
+
+
+def test_orjson_codec_converts_nan_inf_numpy_bytes_and_rejects_unknown_without_importing_pandas():
+    import ast
+    import inspect
+
+    import numpy as np
+    import orjson
+    import pandas as pd
+    import pytest
+
+    from google_meridian_mcp_server.execution import base_subprocess
+    from google_meridian_mcp_server.execution.base_subprocess import (
+        orjson_dumps_bytes,
+        orjson_loads_bytes,
+    )
+
+    # Server-side base_subprocess must never import pandas or numpy.
+    tree = ast.parse(inspect.getsource(base_subprocess))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert "pandas" not in imported
+    assert "numpy" not in imported
+
+    payload = {
+        "nan": float("nan"),
+        "pos_inf": float("inf"),
+        "neg_inf": float("-inf"),
+        "np_bool": np.bool_(True),
+        "arr": np.array([1, 2]),
+        "strided": np.array([1, 2, 3])[::2],
+        "raw": b"abc",
+        "ts": pd.Timestamp("2025-01-01"),
+    }
+    encoded = orjson_dumps_bytes(payload)
+    assert isinstance(encoded, bytes)
+    assert b"NaN" not in encoded
+    assert b"Infinity" not in encoded
+
+    decoded = orjson_loads_bytes(encoded)
+    assert decoded["nan"] is None
+    assert decoded["pos_inf"] is None
+    assert decoded["neg_inf"] is None
+    assert decoded["np_bool"] is True and type(decoded["np_bool"]) is bool
+    assert decoded["arr"] == [1, 2]
+    assert decoded["strided"] == [1, 3]
+    assert decoded["raw"] == "abc"
+    assert decoded["ts"].startswith("2025-01-01")
+
+    with pytest.raises((TypeError, orjson.JSONEncodeError)):
+        orjson_dumps_bytes({"bad": object()})

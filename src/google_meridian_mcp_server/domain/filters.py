@@ -57,6 +57,29 @@ TRAINING_DATASETS = (
     "controls",
 )
 
+CHANNEL_SUMMARY_TYPE_ORDER = (
+    "baseline_summary_metrics",
+    "paid_summary_metrics",
+    "roi",
+    "cpik",
+    "marginal_roi",
+    "marginal_cpik",
+)
+CHANNEL_SUMMARY_TYPES = frozenset(CHANNEL_SUMMARY_TYPE_ORDER)
+REVENUE_ONLY_CHANNEL_SUMMARY_TYPES = frozenset({"roi", "marginal_roi"})
+
+CONTRIBUTION_TYPE_ORDER = ("contribution_metrics", "contribution_metrics_by_time")
+CONTRIBUTION_TYPES = frozenset(CONTRIBUTION_TYPE_ORDER)
+
+RESPONSE_DYNAMICS_TYPE_ORDER = ("adstock_decay", "alpha_summary")
+RESPONSE_DYNAMICS_TYPES = frozenset(RESPONSE_DYNAMICS_TYPE_ORDER)
+
+RESPONSE_CURVE_TYPE_ORDER = ("response_curves", "response_curve_summary")
+RESPONSE_CURVE_TYPES = frozenset(RESPONSE_CURVE_TYPE_ORDER)
+
+FUNNEL_BREAKDOWN_TYPE_ORDER = ("channel_breakdown", "mediator_lift")
+FUNNEL_BREAKDOWN_TYPES = frozenset(FUNNEL_BREAKDOWN_TYPE_ORDER)
+
 
 class AnalysisFilters(BaseModel):
     """Normalized analysis filters accepted by grouped analysis tools."""

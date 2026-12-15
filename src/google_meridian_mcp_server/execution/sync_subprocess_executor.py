@@ -3,25 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import json
 import logging
-import os
 import shutil
-import tempfile
 import time
 from pathlib import Path
+from typing import IO, Any
 
 from google_meridian_mcp_server.domain.errors import (
     MeridianMcpError,
     WorkerFailedError,
     WorkerTimeoutError,
 )
-from google_meridian_mcp_server.execution.base_subprocess import BaseSubprocessExecutor
+from google_meridian_mcp_server.execution.base_subprocess import (
+    DEFAULT_WORKDIR_ROOT as DEFAULT_WORKDIR_ROOT,
+)
+from google_meridian_mcp_server.execution.base_subprocess import (
+    BaseSubprocessExecutor,
+)
+from google_meridian_mcp_server.execution.worker_process import WorkerProcessHandle
 
-_LOG_TAIL = 4096
-
-DEFAULT_WORKDIR_ROOT = "/tmp/mmm-analysis"
 # F10b: retained analysis workdirs (timeout / spawn failure / non-domain rc!=0)
 # and optimization worker log files accumulate unboundedly; the startup sweep
 # bounds their age at 7 days. Was ANALYSIS_WORKDIR_TTL_SECONDS.
@@ -62,6 +62,11 @@ def sweep_stale_entries(
             continue
 
 
+def _close_and_remove(log_file: IO[Any], workdir: Path) -> None:
+    log_file.close()
+    shutil.rmtree(workdir, ignore_errors=True)
+
+
 class SyncSubprocessExecutor(BaseSubprocessExecutor):
     def __init__(
         self,
@@ -75,104 +80,81 @@ class SyncSubprocessExecutor(BaseSubprocessExecutor):
         self._run_timeout = run_timeout
         self._root = Path(workdir_root)
         self._live: set[int] = set()
-        self._cleanup_tasks: set = set()
-        # F11: tracks every shielded spawn from creation until it resolves
-        # (success, exception, or cancellation) -- independent of whether the
-        # caller's own await was ever cancelled. shutdown() needs this because
-        # a spawn genuinely in flight (caller not cancelled) has no pid in
-        # `_live` yet and no entry in `_cleanup_tasks` yet either; without
-        # tracking it, shutdown() would have nothing to wait for or cancel.
-        self._pending_spawns: set = set()
+        self._handle = WorkerProcessHandle()
+
+    @property
+    def _pending_spawns(self) -> set[asyncio.Task[asyncio.subprocess.Process]]:
+        return self._handle.pending_spawns
+
+    @property
+    def _cleanup_tasks(self) -> set[asyncio.Task[Any]]:
+        return self._handle.cleanup_tasks
+
+    def _kill_live(self) -> None:
+        for pid in list(self._live):
+            self.kill_group(pid)
+        self._live.clear()
 
     async def run(self, operation, model_id, params) -> dict:
         proc, keep, deferred_cleanup = None, False, False
-        log_file = None
+        log_file: IO[Any] | None = None
         workdir: Path | None = None
         try:
             try:
-                # mkdir/mkdtemp are inside this wrapped try (not before it):
+                # mkdir/mkdtemp/req serialization are inside this wrapped try:
                 # ENOSPC/EMFILE/permission errors here must translate to a
-                # WorkerFailedError envelope too, same as a spawn failure --
-                # not escape as a raw OSError past the tool handlers.
-                self._root.mkdir(parents=True, exist_ok=True)
-                workdir = Path(tempfile.mkdtemp(dir=self._root))
-                req = workdir / "req.json"
-                resp = workdir / "resp.json"
+                # WorkerFailedError envelope too, same as a spawn failure.
+                workdir, req, resp = await self._handle.prepare_request_dir(
+                    self._root,
+                    {"operation": operation, "model_id": model_id, "params": params},
+                )
                 logp = workdir / "log"
-                req.write_text(
-                    json.dumps(
-                        {"operation": operation, "model_id": model_id, "params": params}
-                    ),
-                    encoding="utf-8",
-                )
-                log_file = open(logp, "w")  # noqa: SIM115
-                # Shield the spawn itself: create_subprocess_exec can fork+exec the
-                # child and then be cancelled while still awaiting its internal
-                # connection-made waiter, which would raise CancelledError to us
-                # *before* we ever get the Process back — orphaning the child with
-                # no pid in self._live for kill_group/shutdown() to find. Shielding
-                # lets the spawn finish so a deferred teardown can kill+reap it and
-                # only THEN remove the workdir (never before the child is dead).
-                spawn_task = asyncio.ensure_future(
-                    asyncio.create_subprocess_exec(
-                        *self.worker_argv("analysis", str(req), str(resp)),
-                        env=self.child_env(None),
-                        **self.popen_redirect_kwargs(log_file),
-                    )
-                )
-                # F11: track from creation to resolution, regardless of why it
-                # resolves (normal return, exception, or cancellation) -- this
-                # is what lets shutdown() find + drain a spawn that is still
-                # pending because the CALLER (this coroutine) was never itself
-                # cancelled, only shutdown() was invoked concurrently.
-                self._pending_spawns.add(spawn_task)
-                spawn_task.add_done_callback(self._pending_spawns.discard)
+                log_file = await asyncio.to_thread(open, logp, "w")
+                captured_log_file = log_file
+                captured_workdir = workdir
                 try:
-                    proc = await asyncio.shield(spawn_task)
-                except asyncio.CancelledError:
-                    # Hand ownership of workdir + log_file to a deferred teardown
-                    # that fires once the shielded spawn resolves; the sync finally
-                    # must NOT rmtree/close underneath the still-launching child.
-                    deferred_cleanup = True
-                    spawn_task.add_done_callback(
-                        lambda t: self._on_spawn_after_cancel(t, workdir, log_file)
+                    proc = await self._handle.spawn(
+                        self.worker_argv("analysis", str(req), str(resp)),
+                        self.child_env(None),
+                        stdout=log_file,
+                        stderr=log_file,
+                        on_cancel_cleanup=lambda: _close_and_remove(
+                            captured_log_file, captured_workdir
+                        ),
                     )
+                except asyncio.CancelledError:
+                    # Ownership of workdir + log_file was handed to deferred teardown.
+                    deferred_cleanup = True
                     raise
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001 - translate spawn/setup failures
-                # EMFILE, disk full, etc: don't let a raw OSError escape past
-                # tool handlers' `except MeridianMcpError` -- translate to a
-                # worker_failed envelope instead of a bare protocol error.
                 raise WorkerFailedError(f"failed to spawn worker: {exc}") from exc
+
             self._live.add(proc.pid)
             try:
                 rc = await asyncio.wait_for(proc.wait(), timeout=self._run_timeout)
             except asyncio.TimeoutError:
-                self.kill_group(proc.pid)
-                with contextlib.suppress(Exception):
-                    await proc.wait()
+                await self._handle.terminate(proc, graceful_timeout=0.0)
                 keep = True
                 log.warning(
                     "analysis worker timed out after %ss; log tail:\n%s",
                     self._run_timeout,
-                    self._tail(logp),
+                    await self._handle.tail_log_async(logp),
                 )
                 raise WorkerTimeoutError(f"exceeded {self._run_timeout}s") from None
             except asyncio.CancelledError:
-                self.kill_group(proc.pid)
-                with contextlib.suppress(Exception):
-                    await proc.wait()
+                await self._handle.terminate(proc, graceful_timeout=0.0)
                 raise
+
             try:
-                result, keep = self._decode(rc, resp, logp)
+                result = await self._handle.decode_response_async(rc, resp, logp)
             except WorkerFailedError:
                 keep = True  # infra failure: retain workdir for postmortem
                 raise
             except MeridianMcpError:
-                # Well-formed error payload (e.g. internal_error) but the
-                # worker still exited non-zero -> infra/internal failure, not
-                # a normal domain outcome. Retain the workdir+log so the
-                # traceback (child-log-only per spec) survives. A domain
-                # error with rc == 0 keeps the existing keep=False behavior.
+                # Well-formed error payload (e.g. internal_error) with rc != 0
+                # -> retain workdir + log so the child-log traceback survives.
                 if rc != 0:
                     keep = True
                 raise
@@ -183,134 +165,14 @@ class SyncSubprocessExecutor(BaseSubprocessExecutor):
             if not deferred_cleanup:
                 if log_file is not None:
                     log_file.close()
-                # workdir may be None if mkdir/mkdtemp itself is what failed
-                # (translated to WorkerFailedError above) -- nothing to remove.
                 if not keep and workdir is not None:
-                    shutil.rmtree(workdir, ignore_errors=True)
-
-    def _decode(self, rc, resp, logp):
-        # returns (result, keep_workdir). keep=True only on infra failure.
-        if not resp.exists():
-            log.warning(
-                "analysis worker produced no response (exit %s); log tail:\n%s",
-                rc,
-                self._tail(logp),
-            )
-            raise WorkerFailedError(f"no response (exit {rc})")
-        try:
-            payload = json.loads(resp.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            log.warning(
-                "analysis worker produced bad response (exit %s); log tail:\n%s",
-                rc,
-                self._tail(logp),
-            )
-            raise WorkerFailedError(f"bad response (exit {rc})") from None
-        if payload.get("ok"):
-            return payload["result"], False
-        if "error" in payload:
-            raise MeridianMcpError.from_payload(
-                payload["error"]
-            )  # domain error: keep=False (workdir removed)
-        log.warning(
-            "analysis worker produced malformed response (exit %s); log tail:\n%s",
-            rc,
-            self._tail(logp),
-        )
-        raise WorkerFailedError(f"malformed response (exit {rc})")
-
-    def _on_spawn_after_cancel(self, spawn_task, workdir, log_file) -> None:
-        """Sync done-callback for a shielded spawn whose caller was cancelled.
-        A done-callback can't await, so it schedules the async teardown that
-        kills+reaps any child that came into being, then removes the workdir
-        and closes the log file (ownership handed over by the cancel branch)."""
-        proc = None
-        if not spawn_task.cancelled() and spawn_task.exception() is None:
-            proc = spawn_task.result()
-        task = asyncio.ensure_future(self._deferred_teardown(proc, workdir, log_file))
-        self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
-
-    async def _deferred_teardown(self, proc, workdir, log_file) -> None:
-        """Kill+reap the child (if any), THEN drop the workdir and log fd.
-        Runs exactly once per spawn-cancel; the sync finally skipped both."""
-        try:
-            if proc is not None:
-                self._live.discard(proc.pid)
-                self.kill_group(proc.pid)
-                with contextlib.suppress(Exception):
-                    await proc.wait()
-        finally:
-            log_file.close()
-            shutil.rmtree(workdir, ignore_errors=True)
-
-    @staticmethod
-    def _tail(logp) -> str:
-        # Seek from the end instead of reading the whole file: on the failure
-        # path this is meant to help diagnose, a multi-GB TF log must never be
-        # fully loaded into memory just to report the last few KB of it.
-        with contextlib.suppress(Exception):
-            with open(logp, "rb") as f:
-                size = f.seek(0, os.SEEK_END)
-                f.seek(-min(_LOG_TAIL, size), os.SEEK_END)
-                return f.read().decode("utf-8", "replace")
-        return ""
+                    await self._handle.cleanup_dir_async(workdir)
 
     async def shutdown(self) -> None:
-        # F11: if shutdown() runs while a shielded spawn is still unresolved
-        # (the caller's own `run()` was never cancelled -- shutdown() is
-        # racing a genuinely in-flight call), that spawn's pid isn't in
-        # `_live` yet and its teardown isn't in `_cleanup_tasks` yet either --
-        # nothing above would find or kill it. Cancelling the tracked spawn
-        # task directly (not just the caller's shielded await) forces it to
-        # resolve now; `run`'s own `except CancelledError` branch then
-        # registers the existing deferred-teardown path exactly as it does for
-        # a caller-cancelled run, so the same kill+reap+rmtree logic applies
-        # with no new code path and no risk of double-kill/double-rmtree.
-        #
-        # Loop (bounded: no new work arrives during shutdown) until BOTH
-        # `_pending_spawns` and `_cleanup_tasks` drain -- the continuation
-        # that moves a settled spawn into `_cleanup_tasks` (or, if a race let
-        # it spawn cleanly, into `_live`) runs as a separately scheduled
-        # callback, not synchronously with our own cancel/gather.
-        for _ in range(100):
-            for pid in list(self._live):
-                self.kill_group(pid)
-            self._live.clear()
-
-            pending = [t for t in self._pending_spawns if not t.done()]
-            for t in pending:
-                t.cancel()
-            if self._pending_spawns:
-                await asyncio.gather(
-                    *list(self._pending_spawns), return_exceptions=True
-                )
-
-            # Drain any in-flight deferred teardowns (spawn-cancel path) so their
-            # child is killed+reaped and their workdir/log fd released before the
-            # loop stops — otherwise a pending spawn's callback would never fire.
-            if self._cleanup_tasks:
-                await asyncio.gather(*list(self._cleanup_tasks), return_exceptions=True)
-
-            await asyncio.sleep(0)  # let scheduled continuations/callbacks run
-            if not self._pending_spawns and not self._cleanup_tasks:
-                break
-        else:
-            # R3: the cap was hit without both collections draining -- make a
-            # stuck teardown visible instead of exiting silently.
-            log.warning(
-                "shutdown: drain loop hit its iteration cap with %d pending "
-                "spawn(s) and %d cleanup task(s) still outstanding",
-                len(self._pending_spawns),
-                len(self._cleanup_tasks),
-            )
-
-        # D2: a spawn can resolve cleanly mid-drain -- landing its pid in
-        # `_live` -- AFTER the last top-of-iteration kill pass but before the
-        # loop's break check runs. Do one final kill pass over whatever is in
-        # `_live` now so shutdown() can never exit leaving such a child alive.
-        # kill_group already suppresses ProcessLookupError, so re-killing an
-        # already-dead pid from an earlier pass is harmless.
-        for pid in list(self._live):
-            self.kill_group(pid)
-        self._live.clear()
+        await self._handle.drain(
+            on_round=self._kill_live,
+            max_rounds=100,
+            logger=log,
+        )
+        # D2: final kill pass over any pid that raced into _live mid-drain.
+        self._kill_live()

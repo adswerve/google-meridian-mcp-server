@@ -276,7 +276,7 @@ def test_run_enriches_curves_but_run_future_does_not(monkeypatch):
             return _fake_response_curves()
 
     class FakeBudgetOptimizer:
-        def __init__(self, mmm):
+        def __init__(self, mmm, *, analyzer=None):
             pass
 
         def optimize(self, **kwargs):
@@ -290,6 +290,7 @@ def test_run_enriches_curves_but_run_future_does_not(monkeypatch):
     facade._mmm = MagicMock()
     facade._mediators = {}
     facade.resolve_use_kpi = MagicMock(return_value=False)
+    facade._get_analyzer = MagicMock(return_value=object())
     build_kwargs = lambda config, opt, use_kpi: {}  # noqa: E731
 
     historical_result = facade._run(None, build_kwargs)
@@ -691,17 +692,18 @@ def test_run_hands_the_full_funnel_analyzer_to_the_optimizer_and_splits(monkeypa
 def test_run_on_a_single_model_builds_the_optimizer_as_before(monkeypatch):
     results = _fake_results()
     constructed = _recording_optimizer(monkeypatch, results)
+    analyzer = object()
     facade = OptimizerFacade.__new__(OptimizerFacade)
     facade._mmm = mmm = MagicMock()
     facade._mediators = {}
     facade.resolve_use_kpi = MagicMock(return_value=False)
-    facade._get_analyzer = MagicMock()
+    facade._get_analyzer = MagicMock(return_value=analyzer)
     facade._direct_incremental = MagicMock()
 
     result = facade._run(None, lambda config, opt, use_kpi: {})
 
-    assert constructed == [((mmm,), {})]
-    facade._get_analyzer.assert_not_called()
+    assert constructed == [((mmm,), {"analyzer": analyzer})]
+    facade._get_analyzer.assert_called_once_with()
     facade._direct_incremental.assert_not_called()
     (row,) = result["channel_tables"]["optimized"]
     assert "incremental_outcome_direct" not in row

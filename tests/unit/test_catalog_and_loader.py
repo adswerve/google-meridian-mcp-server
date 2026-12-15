@@ -136,7 +136,7 @@ class TestModelCatalogCaching:
 
         with mock.patch(
             "google_meridian_mcp_server.meridian.catalog.AnalyzerFacade",
-            side_effect=lambda model: {"model": model},
+            side_effect=lambda loaded: {"model": loaded.mmm},
         ) as facade_cls:
             first = catalog.get_facade("demo")
             second = catalog.get_facade("demo")
@@ -144,7 +144,8 @@ class TestModelCatalogCaching:
         assert first is second
         assert first == {"model": "loaded-model"}
         catalog.resolve.assert_called_once_with("demo")
-        facade_cls.assert_called_once_with("loaded-model")
+        facade_cls.assert_called_once()
+        assert facade_cls.call_args.args[0].mmm == "loaded-model"
 
     def test_get_interrogator_reuses_cached_facade(self):
         entry = _make_entry()
@@ -157,4 +158,4 @@ class TestModelCatalogCaching:
         catalog.get_facade = mock.Mock(return_value=facade)  # type: ignore[method-assign]
 
         assert catalog.get_interrogator("demo") is facade
-        catalog.get_facade.assert_called_once_with("demo")
+        catalog.get_facade.assert_called_once_with("demo", entry=None)
