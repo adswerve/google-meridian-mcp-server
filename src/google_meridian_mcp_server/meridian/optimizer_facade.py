@@ -48,6 +48,11 @@ class OptimizerFacade(MeridianInterrogator):
         mediators: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(loaded_model, mediators)
+        self._engine = (
+            loaded_model.optimization_engine
+            if isinstance(loaded_model, LoadedModel)
+            else None
+        )
 
     def channel_order(self) -> list[str]:
         inputs = self.get_data_inputs()
@@ -67,12 +72,22 @@ class OptimizerFacade(MeridianInterrogator):
         opt = optimizer_mod.BudgetOptimizer(self._mmm, analyzer=self._get_analyzer())
         kwargs = build_kwargs(config, opt, use_kpi)
         assumptions = kwargs.pop("_assumptions", None)
-        results = opt.optimize(**kwargs)
-        curves = (
-            _best_effort(lambda: results.get_response_curves())
-            if enrich_curves
-            else None
-        )
+        engine = getattr(self, "_engine", None)
+        if (
+            engine is not None
+            and getattr(optimizer_mod.BudgetOptimizer, "__module__", "")
+            == "meridian.analysis.optimizer"
+        ):
+            out = engine.run(kwargs, enrich_curves=enrich_curves)
+            results: Any = out
+            curves = out.response_curves
+        else:
+            results = opt.optimize(**kwargs)
+            curves = (
+                _best_effort(lambda: results.get_response_curves())
+                if enrich_curves
+                else None
+            )
         direct = None
         if self.is_full_funnel:
             direct = {

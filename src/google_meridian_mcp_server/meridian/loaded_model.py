@@ -12,6 +12,7 @@ from google_meridian_mcp_server.meridian.counterfactual_engine import (
 )
 from google_meridian_mcp_server.meridian.input_reader import InputDatasetReader
 from google_meridian_mcp_server.meridian.metadata import ModelMetadataInspector
+from google_meridian_mcp_server.meridian.optimization_engine import OptimizationEngine
 from google_meridian_mcp_server.meridian.response_curve_engine import (
     ResponseCurveEngine,
     StaticDynamicsCache,
@@ -129,6 +130,13 @@ class LoadedModel:
         self.analyzers = AnalyzerSet(mmm, self.mediators)
         self.metadata = ModelMetadataInspector(mmm, self.mediators)
         self.counterfactuals = CounterfactualEngine(mmm, self.analyzers, self.metadata)
+        self.optimization_engine = OptimizationEngine(
+            mmm,
+            self.analyzers,
+            self.metadata,
+            self.counterfactuals,
+            max_cached_grids=8,
+        )
         self.summaries = PosteriorSummaryEngine(mmm, self.analyzers, self.metadata)
         self.curves = ResponseCurveEngine(
             mmm, self.analyzers, self.metadata, counterfactuals=self.counterfactuals
