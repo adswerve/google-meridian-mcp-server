@@ -130,8 +130,12 @@ class LoadedModel:
         self.metadata = ModelMetadataInspector(mmm, self.mediators)
         self.counterfactuals = CounterfactualEngine(mmm, self.analyzers, self.metadata)
         self.summaries = PosteriorSummaryEngine(mmm, self.analyzers, self.metadata)
-        self.curves = ResponseCurveEngine(mmm, self.analyzers, self.metadata)
-        self.dynamics = StaticDynamicsCache(self.analyzers, self.metadata)
+        self.curves = ResponseCurveEngine(
+            mmm, self.analyzers, self.metadata, counterfactuals=self.counterfactuals
+        )
+        self.dynamics = StaticDynamicsCache(
+            self.analyzers, self.metadata, counterfactuals=self.counterfactuals
+        )
         self.datasets = InputDatasetReader(mmm, self.metadata)
         self._facade: AnalyzerFacade | None = None
         self._optimizer: OptimizerFacade | None = None

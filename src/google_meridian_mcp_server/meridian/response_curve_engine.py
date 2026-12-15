@@ -9,11 +9,15 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
+import xarray as xr
 
 from google_meridian_mcp_server.domain.filters import AnalysisFilters
 from google_meridian_mcp_server.meridian.metadata import ModelMetadataInspector
 
 if TYPE_CHECKING:
+    from google_meridian_mcp_server.meridian.counterfactual_engine import (
+        CounterfactualEngine,
+    )
     from google_meridian_mcp_server.meridian.loaded_model import AnalyzerSet
 
 _MISSING = object()
@@ -88,11 +92,13 @@ class ResponseCurveEngine:
         analyzers: AnalyzerSet,
         metadata: ModelMetadataInspector,
         *,
+        counterfactuals: CounterfactualEngine | None = None,
         max_cached_slices: int = 16,
     ) -> None:
         self._mmm = mmm
         self._analyzers = analyzers
         self._metadata = metadata
+        self._counterfactuals = counterfactuals
         self._max_cached_slices = max_cached_slices
         self._curve_cache: OrderedDict[tuple[Any, ...], pd.DataFrame] = OrderedDict()
 
@@ -218,6 +224,120 @@ class ResponseCurveEngine:
 
         return total_spend / time_units, time_units, selected_geos, selected_times
 
+    def _build_curve_df(
+        self,
+        spend_multipliers: Sequence[float] | None,
+        *,
+        selected_geos: Sequence[str] | None,
+        selected_times: Sequence[str] | None,
+        use_kpi: bool,
+        confidence_level: float,
+    ) -> pd.DataFrame:
+        if (
+            self._counterfactuals is not None
+            and self._counterfactuals.supports_fast_path()
+        ):
+            from meridian import constants
+            from meridian.analysis import analyzer as analyzer_mod
+
+            mult_list = (
+                list(np.arange(0, 2.2, 0.2))
+                if spend_multipliers is None
+                else list(spend_multipliers)
+            )
+            mult_1d = np.asarray(mult_list, dtype=np.float64)
+            ctx = getattr(self._mmm, "model_context", None)
+            if ctx is not None:
+                include_media = int(ctx.n_media_channels) > 0
+                include_rf = int(ctx.n_rf_channels) > 0
+                channels = list(ctx.input_data.get_all_paid_channels())
+            else:
+                data_inputs = self._metadata.get_data_inputs()
+                include_media = bool(data_inputs["media"])
+                include_rf = bool(data_inputs["rf_media"])
+                channels = list(self._mmm.input_data.get_all_paid_channels())
+
+            hist_spend = np.asarray(
+                self._analyzers.primary.get_aggregated_spend(
+                    selected_geos=selected_geos,
+                    selected_times=selected_times,
+                    include_media=include_media,
+                    include_rf=include_rf,
+                ),
+                dtype=np.float64,
+            )
+            mult_grid = np.broadcast_to(
+                mult_1d[:, None], (len(mult_1d), len(channels))
+            ).copy()
+            draws = self._counterfactuals.evaluate_multipliers(
+                None,
+                mult_grid,
+                selected_geos=selected_geos,
+                selected_times=selected_times,
+                use_kpi=use_kpi,
+                optimal_frequency=None,
+                return_draws=True,
+            )
+            incremental_outcome = np.array(
+                analyzer_mod.get_central_tendency_and_ci(
+                    draws,
+                    confidence_level,
+                    axis=(1, 2),
+                    include_median=False,
+                ),
+                dtype=np.float64,
+                copy=True,
+            )
+            zero_mask = mult_1d == 0.0
+            if np.any(zero_mask):
+                incremental_outcome[zero_mask, :, :] = 0.0
+
+            spend = np.outer(mult_1d, hist_spend)
+            ds = xr.Dataset(
+                data_vars={
+                    constants.SPEND: (
+                        [constants.SPEND_MULTIPLIER, constants.CHANNEL],
+                        spend,
+                    ),
+                    constants.INCREMENTAL_OUTCOME: (
+                        [
+                            constants.SPEND_MULTIPLIER,
+                            constants.CHANNEL,
+                            constants.METRIC,
+                        ],
+                        incremental_outcome,
+                    ),
+                },
+                coords={
+                    constants.CHANNEL: channels,
+                    constants.METRIC: [
+                        constants.MEAN,
+                        constants.CI_LO,
+                        constants.CI_HI,
+                    ],
+                    constants.SPEND_MULTIPLIER: mult_list,
+                },
+                attrs={constants.CONFIDENCE_LEVEL: confidence_level},
+            )
+            return _to_curve_df(ds)
+
+        if spend_multipliers is None:
+            ds = self._analyzers.primary.response_curves(
+                selected_geos=selected_geos,
+                selected_times=selected_times,
+                use_kpi=use_kpi,
+                confidence_level=confidence_level,
+            )
+        else:
+            ds = self._analyzers.primary.response_curves(
+                spend_multipliers=list(spend_multipliers),
+                selected_geos=selected_geos,
+                selected_times=selected_times,
+                use_kpi=use_kpi,
+                confidence_level=confidence_level,
+            )
+        return _to_curve_df(ds)
+
     def _get_standard_curve_df(
         self, filters: AnalysisFilters, *, confidence_level: float = 0.9
     ) -> pd.DataFrame:
@@ -235,13 +355,13 @@ class ResponseCurveEngine:
         if cached is not _MISSING:
             return cached
 
-        ds = self._analyzers.primary.response_curves(
+        df = self._build_curve_df(
+            None,
             selected_geos=selected_geos,
             selected_times=selected_times,
             use_kpi=use_kpi,
             confidence_level=confidence_level,
         )
-        df = _to_curve_df(ds)
         _lru_put(self._curve_cache, key, df, self._max_cached_slices)
         return df
 
@@ -382,14 +502,13 @@ class ResponseCurveEngine:
             spend_multipliers = list(
                 np.linspace(0.0, float(max_mult_ceil), _SATURATION_GRID_POINTS)
             )
-            ds = self._analyzers.primary.response_curves(
-                spend_multipliers=spend_multipliers,
+            curve_df = self._build_curve_df(
+                spend_multipliers,
                 selected_geos=selected_geos,
                 selected_times=selected_times,
                 use_kpi=use_kpi,
                 confidence_level=confidence_level,
             )
-            curve_df = _to_curve_df(ds)
             _lru_put(self._curve_cache, key, curve_df, self._max_cached_slices)
 
         ch_df = curve_df[curve_df["channel"] == channel]
@@ -425,10 +544,12 @@ class StaticDynamicsCache:
         analyzers: AnalyzerSet,
         metadata: ModelMetadataInspector,
         *,
+        counterfactuals: CounterfactualEngine | None = None,
         max_cached_slices: int = 16,
     ) -> None:
         self._analyzers = analyzers
         self._metadata = metadata
+        self._counterfactuals = counterfactuals
         self._mmm = getattr(metadata, "_mmm", None) or getattr(analyzers, "_mmm", None)
         self._max_cached_slices = max_cached_slices
         self._adstock_cache: OrderedDict[float, pd.DataFrame] = OrderedDict()
@@ -526,12 +647,26 @@ class StaticDynamicsCache:
         )
         merged = _lru_get(self._rf_cache, key)
         if merged is _MISSING:
-            ds = self._analyzers.primary.optimal_freq(
-                selected_geos=selected_geos,
-                selected_times=selected_times,
-                use_kpi=use_kpi,
-                confidence_level=confidence_level,
-            )
+            if (
+                self._counterfactuals is not None
+                and self._counterfactuals.supports_fast_path()
+            ):
+                _, ds = self._counterfactuals.evaluate_optimal_frequency(
+                    None,
+                    selected_geos=selected_geos,
+                    selected_times=selected_times,
+                    use_kpi=use_kpi,
+                    confidence_level=confidence_level,
+                    return_grid=True,
+                )
+                assert ds is not None
+            else:
+                ds = self._analyzers.primary.optimal_freq(
+                    selected_geos=selected_geos,
+                    selected_times=selected_times,
+                    use_kpi=use_kpi,
+                    confidence_level=confidence_level,
+                )
             roi = ds["roi"].to_dataframe(name="roi").reset_index()
             roi_wide = (
                 roi.pivot(

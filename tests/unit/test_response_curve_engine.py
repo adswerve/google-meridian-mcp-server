@@ -140,6 +140,11 @@ def _build_synthetic_mmm() -> Any:
     return SimpleNamespace(
         is_national=False,
         input_data=input_data,
+        model_context=SimpleNamespace(
+            n_media_channels=2,
+            n_rf_channels=2,
+            input_data=input_data,
+        ),
         inference_data=SimpleNamespace(posterior=posterior),
         expand_selected_time_dims=_expand_times,
     )
@@ -150,8 +155,27 @@ class _RecordingCurveAnalyzer:
 
     def __init__(self) -> None:
         self.response_curves_calls: list[dict[str, Any]] = []
+        self.get_aggregated_spend_calls: list[dict[str, Any]] = []
         self.adstock_calls: list[dict[str, Any]] = []
         self.optimal_freq_calls: list[dict[str, Any]] = []
+
+    def get_aggregated_spend(self, **kwargs: Any) -> xr.DataArray:
+        self.get_aggregated_spend_calls.append(dict(kwargs))
+        selected_times = kwargs.get("selected_times")
+        n_times = len(selected_times) if selected_times is not None else len(TIMES)
+        channels: list[str] = []
+        values: list[float] = []
+        if kwargs.get("include_media", True):
+            channels.extend(["chA", "chB"])
+            values.extend([100.0 * n_times, 60.0 * n_times])
+        if kwargs.get("include_rf", True):
+            channels.extend(["yt", "tv"])
+            values.extend([50.0 * n_times, 20.0 * n_times])
+        return xr.DataArray(
+            np.asarray(values, dtype=float),
+            dims=["channel"],
+            coords={"channel": channels},
+        )
 
     def response_curves(self, **kwargs: Any) -> xr.Dataset:
         self.response_curves_calls.append(dict(kwargs))
@@ -510,5 +534,263 @@ def test_loaded_model_attaches_curves_and_dynamics_engines():
     assert isinstance(loaded.dynamics, StaticDynamicsCache)
     assert loaded.curves._analyzers is loaded.analyzers
     assert loaded.curves._metadata is loaded.metadata
+    assert loaded.curves._counterfactuals is loaded.counterfactuals
     assert loaded.dynamics._analyzers is loaded.analyzers
     assert loaded.dynamics._metadata is loaded.metadata
+    assert loaded.dynamics._counterfactuals is loaded.counterfactuals
+
+
+class _SpyCounterfactualEngine:
+    """Spy CounterfactualEngine recording fast-path checks and evaluations."""
+
+    def __init__(self, *, fast_path: bool = True) -> None:
+        self.fast_path = fast_path
+        self.supports_calls: list[dict[str, Any]] = []
+        self.evaluate_multipliers_calls: list[dict[str, Any]] = []
+        self.evaluate_optimal_frequency_calls: list[dict[str, Any]] = []
+
+    def supports_fast_path(self, **kwargs: Any) -> bool:
+        self.supports_calls.append(dict(kwargs))
+        return self.fast_path
+
+    def evaluate_multipliers(
+        self,
+        filled_data: Any | None,
+        multipliers: np.ndarray,
+        *,
+        selected_geos: Any = None,
+        selected_times: Any = None,
+        use_posterior: bool = True,
+        use_kpi: bool = False,
+        optimal_frequency: Any = None,
+        return_draws: bool = False,
+        batch_size: int = 100,
+    ) -> np.ndarray:
+        mult = np.asarray(multipliers, dtype=float)
+        self.evaluate_multipliers_calls.append(
+            {
+                "filled_data": filled_data,
+                "multipliers": mult.copy(),
+                "selected_geos": selected_geos,
+                "selected_times": selected_times,
+                "use_posterior": use_posterior,
+                "use_kpi": use_kpi,
+                "optimal_frequency": optimal_frequency,
+                "return_draws": return_draws,
+                "batch_size": batch_size,
+            }
+        )
+        n_times = len(selected_times) if selected_times is not None else len(TIMES)
+        base_weekly = np.array([100.0, 60.0, 50.0, 20.0])
+        slope = 0.5 if use_kpi else 2.0
+        mean_inc = mult * (base_weekly[None, :] * n_times) * slope
+        # Shape (K, n_chains=2, n_draws=3, n_paid=4); symmetric offsets around mean_inc
+        offsets = np.array([[0.9, 1.0, 1.1], [0.9, 1.0, 1.1]])
+        draws = mean_inc[:, None, None, :] * offsets[None, :, :, None]
+        if return_draws:
+            return draws
+        return draws.mean(axis=(1, 2))
+
+    def evaluate_optimal_frequency(
+        self,
+        filled_data: Any | None,
+        *,
+        selected_geos: Any = None,
+        selected_times: Any = None,
+        use_posterior: bool = True,
+        use_kpi: bool = False,
+        max_frequency: float | None = None,
+        confidence_level: float = 0.9,
+        return_grid: bool = False,
+    ) -> tuple[np.ndarray, xr.Dataset | None]:
+        self.evaluate_optimal_frequency_calls.append(
+            {
+                "filled_data": filled_data,
+                "selected_geos": selected_geos,
+                "selected_times": selected_times,
+                "use_posterior": use_posterior,
+                "use_kpi": use_kpi,
+                "max_frequency": max_frequency,
+                "confidence_level": confidence_level,
+                "return_grid": return_grid,
+            }
+        )
+        opt = np.array([2.0, 1.0], dtype=np.float64)
+        if not return_grid:
+            return opt, None
+        cl = float(confidence_level)
+        ds = xr.Dataset(
+            data_vars={
+                "roi": (
+                    ("frequency", "rf_channel", "metric"),
+                    np.array(
+                        [
+                            [
+                                [1.5, 1.5, 1.5 - 0.1 * cl, 1.5 + 0.1 * cl],
+                                [1.0, 1.0, 0.9, 1.1],
+                            ],
+                            [
+                                [2.0, 2.0, 1.8, 2.2],
+                                [1.2, 1.2, 1.1, 1.3],
+                            ],
+                        ]
+                    ),
+                ),
+                "optimal_frequency": (("rf_channel",), opt),
+            },
+            coords={
+                "frequency": [1.0, 2.0],
+                "rf_channel": ["yt", "tv"],
+                "metric": ["mean", "median", "ci_lo", "ci_hi"],
+            },
+        )
+        return opt, ds
+
+
+def test_standard_curves_delegate_to_counterfactual_engine_with_historical_rf_freq():
+    mmm = _build_synthetic_mmm()
+    analyzers = AnalyzerSet(mmm)
+    fake = _RecordingCurveAnalyzer()
+    analyzers._primary = fake
+    metadata = ModelMetadataInspector(mmm)
+    spy = _SpyCounterfactualEngine(fast_path=True)
+    engine = ResponseCurveEngine(mmm, analyzers, metadata, counterfactuals=spy)
+
+    filters = AnalysisFilters(
+        start_date=date(2024, 1, 8), end_date=date(2024, 1, 15), use_kpi=False
+    )
+    curves_df = engine.response_curves(filters, confidence_level=0.9)
+    # Summary reuses cached standard curve without re-evaluating.
+    summary_df = engine.response_curve_summary(filters, confidence_level=0.9)
+    # Saturation curve (50 points) also delegates to CounterfactualEngine.
+    resp = engine.spend_response("chA", [100.0, 200.0], filters, confidence_level=0.9)
+
+    assert len(fake.response_curves_calls) == 0
+    assert len(spy.evaluate_multipliers_calls) == 2
+    assert len(fake.get_aggregated_spend_calls) == 2
+    for spend_call in fake.get_aggregated_spend_calls:
+        assert spend_call["include_media"] is True
+        assert spend_call["include_rf"] is True
+        assert spend_call["selected_times"] == ["2024-01-08", "2024-01-15"]
+
+    std_call, sat_call = spy.evaluate_multipliers_calls
+    for call in (std_call, sat_call):
+        assert call["filled_data"] is None
+        assert call["optimal_frequency"] is None
+        assert call["return_draws"] is True
+        assert call["selected_times"] == ["2024-01-08", "2024-01-15"]
+        assert call["use_kpi"] is False
+    assert std_call["multipliers"].shape == (11, 4)
+    assert sat_call["multipliers"].shape == (50, 4)
+
+    assert set(curves_df.columns) == {
+        "channel",
+        "spend_multiplier",
+        "metric",
+        "spend",
+        "incremental_outcome",
+    }
+    assert set(curves_df["metric"].unique()) == {"mean", "ci_lo", "ci_hi"}
+    assert set(curves_df["channel"].unique()) == {"chA", "chB", "yt", "tv"}
+    # Zero multiplier yields exactly 0.0 for all metrics.
+    zero_rows = curves_df[curves_df["spend_multiplier"] == 0.0]
+    assert np.all(zero_rows["incremental_outcome"].to_numpy() == 0.0)
+    # chA over 2 periods: hist_spend=200, at m=1.0 -> mean=400, ci_lo < mean < ci_hi
+    cha_1 = summary_df[
+        (summary_df["channel"] == "chA") & (summary_df["spend_multiplier"] == 1.0)
+    ].iloc[0]
+    assert cha_1["spend"] == pytest.approx(200.0)
+    assert cha_1["mean"] == pytest.approx(400.0)
+    assert cha_1["ci_lo"] < cha_1["mean"] < cha_1["ci_hi"]
+
+    # spend_response interpolation on chA (slope=2.0 -> 100->200, 200->400)
+    assert resp[0]["mean"] == pytest.approx(200.0)
+    assert resp[1]["mean"] == pytest.approx(400.0)
+    assert resp[0]["ci_lo"] < resp[0]["mean"] < resp[0]["ci_hi"]
+
+
+def test_response_curve_engine_falls_back_when_fast_path_unsupported():
+    mmm = _build_synthetic_mmm()
+    analyzers = AnalyzerSet(mmm)
+    fake = _RecordingCurveAnalyzer()
+    analyzers._primary = fake
+    metadata = ModelMetadataInspector(mmm)
+    spy = _SpyCounterfactualEngine(fast_path=False)
+    engine = ResponseCurveEngine(mmm, analyzers, metadata, counterfactuals=spy)
+
+    filters = AnalysisFilters(use_kpi=False)
+    curves_df = engine.response_curves(filters, confidence_level=0.9)
+    resp = engine.spend_response("chA", [100.0, 200.0], filters, confidence_level=0.9)
+
+    assert len(spy.supports_calls) == 2
+    assert len(spy.evaluate_multipliers_calls) == 0
+    assert len(fake.get_aggregated_spend_calls) == 0
+    assert len(fake.response_curves_calls) == 2
+    assert set(curves_df.columns) == {
+        "channel",
+        "spend_multiplier",
+        "metric",
+        "spend",
+        "incremental_outcome",
+    }
+    assert resp[0]["mean"] == pytest.approx(200.0)
+    assert resp[1]["mean"] == pytest.approx(400.0)
+
+
+def test_reach_frequency_delegates_to_counterfactual_engine_and_falls_back():
+    mmm = _build_synthetic_mmm()
+    analyzers = AnalyzerSet(mmm)
+    fake = _RecordingCurveAnalyzer()
+    analyzers._primary = fake
+    metadata = ModelMetadataInspector(mmm)
+    filters = AnalysisFilters(
+        geos=["g0"],
+        start_date=date(2024, 1, 8),
+        end_date=date(2024, 1, 15),
+        use_kpi=False,
+    )
+
+    # Fast path delegates to CounterfactualEngine.evaluate_optimal_frequency(..., return_grid=True)
+    spy_fast = _SpyCounterfactualEngine(fast_path=True)
+    cache_fast = StaticDynamicsCache(analyzers, metadata, counterfactuals=spy_fast)
+    rf_fast = cache_fast.reach_frequency(filters, confidence_level=0.9)
+
+    assert len(fake.optimal_freq_calls) == 0
+    assert len(spy_fast.evaluate_optimal_frequency_calls) == 1
+    rf_call = spy_fast.evaluate_optimal_frequency_calls[0]
+    assert rf_call["filled_data"] is None
+    assert rf_call["return_grid"] is True
+    assert rf_call["confidence_level"] == 0.9
+    assert rf_call["selected_geos"] == ["g0"]
+    assert rf_call["selected_times"] == ["2024-01-08", "2024-01-15"]
+    assert rf_call["use_kpi"] is False
+    assert list(rf_fast.columns) == [
+        "channel",
+        "frequency",
+        "roi",
+        "ci_lo",
+        "ci_hi",
+        "optimal_frequency",
+    ]
+    yt_f2 = rf_fast[(rf_fast["channel"] == "yt") & (rf_fast["frequency"] == 2.0)].iloc[
+        0
+    ]
+    assert yt_f2["roi"] == pytest.approx(2.0)
+    assert yt_f2["optimal_frequency"] == pytest.approx(2.0)
+
+    # Unsupported fast path falls back cleanly to analyzers.primary.optimal_freq(...)
+    spy_slow = _SpyCounterfactualEngine(fast_path=False)
+    cache_slow = StaticDynamicsCache(analyzers, metadata, counterfactuals=spy_slow)
+    rf_slow = cache_slow.reach_frequency(filters, confidence_level=0.9)
+
+    assert len(spy_slow.supports_calls) == 1
+    assert len(spy_slow.evaluate_optimal_frequency_calls) == 0
+    assert len(fake.optimal_freq_calls) == 1
+    assert list(rf_slow.columns) == [
+        "channel",
+        "frequency",
+        "roi",
+        "ci_lo",
+        "ci_hi",
+        "optimal_frequency",
+    ]
