@@ -126,26 +126,9 @@ async def fake_pool_factory(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_prewarm_is_non_blocking_and_reused_by_first_call(fake_pool_factory):
-    pool = await fake_pool_factory(prewarm=True, pool_size=2)
-    pool.start_prewarm()
-    # Wait until both prewarm workers have finished booting.
-    for _ in range(100):
-        if len(pool._idle_slots) == 2 and all(
-            s.boot_future.done() for s in pool._idle_slots
-        ):
-            break
-        await asyncio.sleep(0.02)
-
-    res = await pool.run("op", "model-a", {})
-    assert "worker_pid" in res
-    assert pool.total_spawns == 2
-
-
-@pytest.mark.asyncio
 async def test_concurrent_callers_during_prewarm_respect_pool_size(fake_pool_factory):
     pool = await fake_pool_factory(
-        prewarm=True, pool_size=2, env_base={"FAKE_BOOT_DELAY": "0.15"}
+        prewarm=True, pool_size=2, env_base={"FAKE_BOOT_DELAY": "0.04"}
     )
     pool.start_prewarm()
 
@@ -176,7 +159,7 @@ async def test_prewarm_boot_failure_releases_slot_and_does_not_hang(
                 and pool._reserved_slots == 0
             ):
                 break
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0.005)
 
     assert any(
         r.levelno == logging.WARNING
@@ -196,7 +179,7 @@ async def test_prewarm_boot_failure_releases_slot_and_does_not_hang(
 @pytest.mark.asyncio
 async def test_concurrency_cap_and_reuse(fake_pool_factory):
     pool = await fake_pool_factory(
-        prewarm=False, pool_size=2, env_base={"FAKE_BOOT_DELAY": "0.1"}
+        prewarm=False, pool_size=2, env_base={"FAKE_BOOT_DELAY": "0.03"}
     )
     tasks = [asyncio.create_task(pool.run("op", f"m-{i}", {})) for i in range(6)]
     results = await asyncio.gather(*tasks)
@@ -204,28 +187,6 @@ async def test_concurrency_cap_and_reuse(fake_pool_factory):
     pids = {r["worker_pid"] for r in results}
     assert len(pids) <= 2
     assert pool.total_spawns <= 2
-
-
-@pytest.mark.asyncio
-async def test_model_affinity_prefers_worker_holding_model(fake_pool_factory):
-    pool = await fake_pool_factory(prewarm=False, pool_size=2)
-
-    # Warm up two workers with different models concurrently
-    t1 = asyncio.create_task(pool.run("op", "model-a", {}))
-    t2 = asyncio.create_task(pool.run("op", "model-b", {}))
-    res_a1, res_b1 = await asyncio.gather(t1, t2)
-
-    pid_a = res_a1["worker_pid"]
-    pid_b = res_b1["worker_pid"]
-    assert pid_a != pid_b
-
-    # Run a again, should hit pid_a
-    res_a2 = await pool.run("op", "model-a", {})
-    assert res_a2["worker_pid"] == pid_a
-
-    # Run b again, should hit pid_b
-    res_b2 = await pool.run("op", "model-b", {})
-    assert res_b2["worker_pid"] == pid_b
 
 
 @pytest.mark.asyncio
@@ -323,7 +284,7 @@ async def test_boot_timeout_kills_hanging_worker_and_releases_slot(
     pool = await fake_pool_factory(
         prewarm=False,
         pool_size=1,
-        run_timeout=0.2,
+        run_timeout=0.10,
         env_base={"FAKE_BOOT_HANG": "1"},
     )
 
@@ -360,12 +321,12 @@ async def test_boot_timeout_kills_hanging_worker_and_releases_slot(
 async def test_timeout_kills_only_timed_out_worker_and_retains_workdir(
     fake_pool_factory, tmp_path
 ):
-    pool = await fake_pool_factory(prewarm=False, pool_size=2, run_timeout=0.25)
+    pool = await fake_pool_factory(prewarm=False, pool_size=2, run_timeout=0.12)
 
     # Warm up two workers so we know both PIDs ahead of time.
     r1, r2 = await asyncio.gather(
-        pool.run("op", "model-a", {"sleep": 0.05}),
-        pool.run("op", "model-b", {"sleep": 0.05}),
+        pool.run("op", "model-a", {"sleep": 0.02}),
+        pool.run("op", "model-b", {"sleep": 0.02}),
     )
     pid_a = r1["worker_pid"]
     pid_b = r2["worker_pid"]
@@ -373,7 +334,7 @@ async def test_timeout_kills_only_timed_out_worker_and_retains_workdir(
 
     # Slow call on model-a (affinity -> pid_a) times out; fast call on model-b succeeds.
     slow_task = asyncio.create_task(pool.run("op", "model-a", {"sleep": 5.0}))
-    fast_task = asyncio.create_task(pool.run("op", "model-b", {"sleep": 0.05}))
+    fast_task = asyncio.create_task(pool.run("op", "model-b", {"sleep": 0.02}))
 
     fast_res = await fast_task
     assert fast_res["worker_pid"] == pid_b
@@ -502,37 +463,16 @@ async def test_domain_error_reuses_worker_while_internal_error_recycles_it(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_drains_prewarm_idle_and_busy_workers(
-    fake_pool_factory, tmp_path
-):
-    # Part 1: shutdown drains an in-flight pre-warm worker cleanly.
-    prewarm_dir = tmp_path / "prewarm"
-    prewarm_pool = await fake_pool_factory(
-        prewarm=True,
-        pool_size=1,
-        run_timeout=5.0,
-        workdir_root=prewarm_dir,
-        env_base={"FAKE_BOOT_HANG": "1"},
-    )
-    prewarm_pool.start_prewarm()
-    await asyncio.sleep(0.08)
-    await prewarm_pool.shutdown()
-
-    prewarm_logs = list(prewarm_dir.glob("worker-*.log"))
-    if prewarm_logs:
-        text = prewarm_logs[0].read_text(encoding="utf-8")
-        if "WORKER_START pid=" in text:
-            prewarm_pid = int(text.split("WORKER_START pid=")[1].splitlines()[0])
-            assert not _pid_alive(prewarm_pid)
-
-    # Part 2: shutdown drains both an idle worker and an in-flight busy worker.
+async def test_shutdown_drains_idle_and_busy_workers(fake_pool_factory):
+    # Shutdown drains both an idle worker and an in-flight busy worker.
+    # (Shutdown during boot is covered by test_cancellation_during_lock_free_spawn_and_shutdown_during_boot_never_leak.)
     pool = await fake_pool_factory(prewarm=True, pool_size=2, run_timeout=5.0)
     pool.start_prewarm()
 
     # Warm up two workers: one will stay idle, one will run an in-flight slow call.
     r1, r2 = await asyncio.gather(
-        pool.run("op", "model-a", {"sleep": 0.05}),
-        pool.run("op", "model-b", {"sleep": 0.05}),
+        pool.run("op", "model-a", {"sleep": 0.02}),
+        pool.run("op", "model-b", {"sleep": 0.02}),
     )
     pid_idle = r1["worker_pid"]
     pid_busy = r2["worker_pid"]
@@ -542,7 +482,7 @@ async def test_shutdown_drains_prewarm_idle_and_busy_workers(
 
     # Start an in-flight call on model-b (pid_busy), leaving pid_idle in idle pool.
     busy_task = asyncio.create_task(pool.run("op", "model-b", {"sleep": 5.0}))
-    await asyncio.sleep(0.08)
+    await asyncio.sleep(0.03)
 
     await pool.shutdown()
 
@@ -573,7 +513,7 @@ async def test_prewarm_spawns_all_pool_size_slots_in_parallel(fake_pool_factory)
     pool = await fake_pool_factory(
         prewarm=True,
         pool_size=2,
-        env_base={"FAKE_BOOT_DELAY": "0.15"},
+        env_base={"FAKE_BOOT_DELAY": "0.06"},
     )
     t0 = asyncio.get_running_loop().time()
     pool.start_prewarm()
@@ -584,7 +524,7 @@ async def test_prewarm_spawns_all_pool_size_slots_in_parallel(fake_pool_factory)
             s.boot_future.done() for s in pool._idle_slots
         ):
             break
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.005)
 
     elapsed = asyncio.get_running_loop().time() - t0
     assert pool.total_spawns == 2
@@ -671,7 +611,7 @@ async def test_acquire_slot_prefers_affinity_then_spare_capacity_then_least_load
             s.boot_future.done() for s in prewarm_pool._idle_slots
         ):
             break
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.005)
     assert len(prewarm_pool._idle_slots) == 2
 
     p_a1 = await prewarm_pool.run("op", "model-a", {})

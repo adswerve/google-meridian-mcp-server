@@ -219,7 +219,7 @@ def test_build_burst_calls_distinct_from_warm_calls() -> None:
 
 
 async def test_run_benchmark_passes_under_target() -> None:
-    client = _MockMcpClient(delay_seconds=0.005)
+    client = _MockMcpClient(delay_seconds=0.001)
     rc = await run_benchmark(
         url="https://mcp.example.run.app",
         model_id=None,
@@ -237,11 +237,11 @@ async def test_run_benchmark_passes_under_target() -> None:
 
 
 async def test_run_benchmark_fails_when_p50_exceeds_target() -> None:
-    client = _MockMcpClient(delay_seconds=0.03)
+    client = _MockMcpClient(delay_seconds=0.003)
     rc = await run_benchmark(
         url="https://mcp.example.run.app",
         model_id="geo-revenue",
-        target_seconds=0.005,
+        target_seconds=0.0005,
         burst=2,
         seed=0,
         sustained=0,

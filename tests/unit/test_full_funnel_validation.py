@@ -1,4 +1,4 @@
-"""validate_full_funnel: every error message and the KPI-mismatch warning (fakes)."""
+"""validate_full_funnel: every error message, KPI-mismatch warning, and loader (fakes)."""
 
 from __future__ import annotations
 
@@ -81,84 +81,57 @@ def _pair():
     return s2, {"M1": s1}
 
 
-def test_valid_pair_has_no_warnings():
+def test_valid_pairs_string_saturation_none_and_lagged_history_have_no_warnings():
     s2, meds = _pair()
     assert validate_full_funnel(s2, meds) == []
 
-
-def test_unknown_mediator_name_lists_valid_channels():
-    s2, meds = _pair()
-    with pytest.raises(InvalidFullFunnelModelError) as exc:
-        validate_full_funnel(s2, {"m1": meds["M1"]})
-    assert "mediators/m1.binpb" in str(exc.value)
-    assert "found: M1" in str(exc.value)
-
-
-def test_no_organic_media_in_kpi_model():
-    with pytest.raises(InvalidFullFunnelModelError, match="no organic media"):
-        validate_full_funnel(_stage(paid=["A"]), {"M1": _stage(paid=["A"])})
-
-
-@pytest.mark.parametrize("saturation", [{"M1": "hill"}, {}, "hill"])
-def test_saturation_must_be_none(saturation):
-    s2, meds = _pair()
-    s2.model_context.model_spec.saturation_spec = saturation
-    with pytest.raises(InvalidFullFunnelModelError, match='"M1": "none"'):
-        validate_full_funnel(s2, meds)
-
-
-def test_string_saturation_none_is_accepted():
-    s2, meds = _pair()
     s2.model_context.model_spec.saturation_spec = "none"
     assert validate_full_funnel(s2, meds) == []
 
+    lagged_s2 = _stage(paid=["A"], organic=["M1"], saturation={"M1": "none"}, lag=2)
+    assert validate_full_funnel(lagged_s2, {"M1": _stage(paid=["A"])}) == []
 
-@pytest.mark.parametrize("geos", [("g1",), ("g2", "g1")])
-def test_geo_mismatch_or_order(geos):
+
+def test_validate_full_funnel_rejects_every_invalid_configuration():
+    # Unknown mediator name lists valid organic channels
+    s2, meds = _pair()
+    with pytest.raises(InvalidFullFunnelModelError) as exc:
+        validate_full_funnel(s2, {"m1": meds["M1"]})
+    assert "mediators/m1.binpb" in str(exc.value) and "found: M1" in str(exc.value)
+
+    # Stage 2 has no organic media
+    with pytest.raises(InvalidFullFunnelModelError, match="no organic media"):
+        validate_full_funnel(_stage(paid=["A"]), {"M1": _stage(paid=["A"])})
+
+    # Saturation must be "none" for each mediator
+    for sat in ({"M1": "hill"}, {}, "hill"):
+        s2, meds = _pair()
+        s2.model_context.model_spec.saturation_spec = sat
+        with pytest.raises(InvalidFullFunnelModelError, match='"M1": "none"'):
+            validate_full_funnel(s2, meds)
+
+    # Geo, time, posterior draws, prior draws, and missing paid channel mismatches
+    mismatch_cases = [
+        (_stage(paid=["A"], geos=("g1",)), "different geos"),
+        (_stage(paid=["A"], geos=("g2", "g1")), "different geos"),
+        (_stage(paid=["A"], times=TIMES[:2]), "different time periods"),
+        (_stage(paid=["A"], draws=5), "same n_chains and n_keep"),
+        (_stage(paid=["A"], prior_draws=3), "sample_prior"),
+        (_stage(paid=["TV"]), "missing from the KPI model: TV"),
+    ]
     s2, _ = _pair()
-    with pytest.raises(InvalidFullFunnelModelError, match="different geos"):
-        validate_full_funnel(s2, {"M1": _stage(paid=["A"], geos=geos)})
+    for bad_s1, match in mismatch_cases:
+        with pytest.raises(InvalidFullFunnelModelError, match=match):
+            validate_full_funnel(s2, {"M1": bad_s1})
 
 
-def test_time_mismatch():
-    s2, _ = _pair()
-    with pytest.raises(InvalidFullFunnelModelError, match="different time periods"):
-        validate_full_funnel(s2, {"M1": _stage(paid=["A"], times=TIMES[:2])})
-
-
-def test_posterior_draw_mismatch():
-    s2, _ = _pair()
-    with pytest.raises(InvalidFullFunnelModelError, match="same n_chains and n_keep"):
-        validate_full_funnel(s2, {"M1": _stage(paid=["A"], draws=5)})
-
-
-def test_prior_draw_mismatch():
-    s2, _ = _pair()
-    with pytest.raises(InvalidFullFunnelModelError, match="sample_prior"):
-        validate_full_funnel(s2, {"M1": _stage(paid=["A"], prior_draws=3)})
-
-
-def test_missing_paid_channel():
-    s2, _ = _pair()
-    with pytest.raises(
-        InvalidFullFunnelModelError, match="missing from the KPI model: TV"
-    ):
-        validate_full_funnel(s2, {"M1": _stage(paid=["TV"])})
-
-
-def test_kpi_not_matching_organic_column_is_a_warning():
+def test_kpi_not_matching_organic_column_emits_warning():
     s2, meds = _pair()
     s2.model_context.input_data.organic_media = (
         s2.model_context.input_data.organic_media * 2
     )
     warnings = validate_full_funnel(s2, meds)
     assert len(warnings) == 1 and "M1" in warnings[0]
-
-
-def test_lagged_media_history_is_not_a_kpi_mismatch():
-    s1 = _stage(paid=["A"])
-    s2 = _stage(paid=["A"], organic=["M1"], saturation={"M1": "none"}, lag=2)
-    assert validate_full_funnel(s2, {"M1": s1}) == []
 
 
 def test_load_full_funnel_loads_sorted_and_validates(monkeypatch):

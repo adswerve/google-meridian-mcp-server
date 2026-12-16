@@ -52,12 +52,14 @@ async def test_ok(tmp_path):
     assert out == {
         "echo": {"operation": "get_contribution", "model_id": "m1", "params": {"x": 1}}
     }
+    assert _entries(tmp_path) == []
 
 
 async def test_domain_error(tmp_path):
     with pytest.raises(MeridianMcpError) as e:
         await mk(tmp_path, ERR).run("op", "m1", {})
     assert e.value.error_code == "missing_model_data"
+    assert _entries(tmp_path) == []
 
 
 async def test_nonzero_exit_worker_failed(tmp_path):
@@ -69,6 +71,7 @@ async def test_nonzero_exit_worker_failed(tmp_path):
     assert e.value.error_code == "worker_failed"
     assert "log_tail" not in e.value.details
     assert "secret internal path" not in str(e.value)
+    assert len(_entries(tmp_path)) == 1
 
 
 async def test_unparseable_response(tmp_path):
@@ -77,27 +80,38 @@ async def test_unparseable_response(tmp_path):
         await mk(tmp_path, bad).run("op", "m1", {})
     assert e.value.error_code == "worker_failed"
     assert "log_tail" not in e.value.details
+    assert len(_entries(tmp_path)) == 1
 
 
 async def test_timeout_kills_fast(tmp_path):
-    t0 = time.time()
+    t0 = time.monotonic()
     with pytest.raises(MeridianMcpError) as e:
-        await mk(tmp_path, "import time; time.sleep(600)", run_timeout=1.0).run(
+        await mk(tmp_path, "import time; time.sleep(600)", run_timeout=0.15).run(
             "op", "m1", {}
         )
-    assert e.value.error_code == "worker_timeout" and time.time() - t0 < 30
+    assert e.value.error_code == "worker_timeout" and time.monotonic() - t0 < 5.0
     assert "log_tail" not in e.value.details
+    assert len(_entries(tmp_path)) == 1
 
 
 async def test_cancellation_kills_child(tmp_path):
     r = mk(tmp_path, "import time; time.sleep(600)")
     task = asyncio.create_task(r.run("op", "m1", {}))
-    await asyncio.sleep(0.5)
+    for _ in range(200):
+        if r._live:
+            break
+        await asyncio.sleep(0.01)
+    assert r._live, "child subprocess did not start in time"
     pid = next(iter(r._live))  # capture before cancel
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.sleep(0.3)
+    for _ in range(200):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.01)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)  # child gone
 
@@ -235,44 +249,6 @@ async def test_internal_error_rc1_retains_workdir_and_log(tmp_path):
     assert "some traceback text" in log_text
 
 
-async def test_workdir_retention_semantics(tmp_path):
-    # success -> workdir removed
-    ok_root = tmp_path / "ok"
-    await mk(ok_root, OK).run("op", "m1", {})
-    assert _entries(ok_root) == []
-
-    # ordinary domain error ({ok:false,error:...}) -> workdir removed
-    err_root = tmp_path / "err"
-    with pytest.raises(MeridianMcpError) as e1:
-        await mk(err_root, ERR).run("op", "m1", {})
-    assert e1.value.error_code == "missing_model_data"
-    assert _entries(err_root) == []
-
-    # worker_failed (nonzero exit, no response) -> workdir RETAINED for postmortem
-    wf_root = tmp_path / "wf"
-    with pytest.raises(MeridianMcpError) as e2:
-        await mk(wf_root, "import sys; sys.exit(3)").run("op", "m1", {})
-    assert e2.value.error_code == "worker_failed"
-    assert len(_entries(wf_root)) == 1
-
-    # worker_failed (unparseable response) -> workdir RETAINED
-    up_root = tmp_path / "up"
-    bad = "import sys,os; resp=sys.argv[-1]; open(resp,'w').write('{not json')"
-    with pytest.raises(MeridianMcpError) as e3:
-        await mk(up_root, bad).run("op", "m1", {})
-    assert e3.value.error_code == "worker_failed"
-    assert len(_entries(up_root)) == 1
-
-    # worker_timeout -> workdir RETAINED
-    to_root = tmp_path / "to"
-    with pytest.raises(MeridianMcpError) as e4:
-        await mk(to_root, "import time; time.sleep(600)", run_timeout=1.0).run(
-            "op", "m1", {}
-        )
-    assert e4.value.error_code == "worker_timeout"
-    assert len(_entries(to_root)) == 1
-
-
 async def test_workdir_setup_failure_translates_to_worker_failed(tmp_path, monkeypatch):
     """F4(a): self._root.mkdir/tempfile.mkdtemp must be INSIDE the wrapped
     try in run (not before it) so ENOSPC/EMFILE/permission failures
@@ -293,39 +269,22 @@ async def test_workdir_setup_failure_translates_to_worker_failed(tmp_path, monke
     assert "EMFILE" in str(exc_info.value)
 
 
-async def test_tail_reads_only_the_end_of_a_large_log(tmp_path):
-    """F10a: tail_log must never read a multi-GB log fully into memory -- it
-    seeks from the end and reads only the last _LOG_TAIL bytes (approx),
-    even for a log much larger than that."""
+async def test_tail_log_reads_large_and_small_files(tmp_path):
+    """F10a: tail_log seeks from the end for large logs and returns small logs in full."""
     from google_meridian_mcp_server.execution.base_subprocess import _LOG_TAIL
-    from google_meridian_mcp_server.execution.sync_subprocess_executor import (
-        SyncSubprocessExecutor,
-    )
 
     logp = tmp_path / "big.log"
-    content = ("x" * 100 + "\n") * (
-        _LOG_TAIL // 10
-    )  # several times larger than the tail
+    content = ("x" * 100 + "\n") * (_LOG_TAIL // 10)
     logp.write_text(content)
-    assert logp.stat().st_size > _LOG_TAIL * 5  # sanity: genuinely large
+    assert logp.stat().st_size > _LOG_TAIL * 5
 
     tail = SyncSubprocessExecutor.tail_log(str(logp))
-
     assert len(tail.encode("utf-8", "replace")) <= _LOG_TAIL
     assert tail == content[-_LOG_TAIL:]
 
-
-async def test_tail_handles_file_smaller_than_tail_limit(tmp_path):
-    """F10a regression: a log smaller than _LOG_TAIL must return in full, not
-    raise (seek(-_LOG_TAIL, SEEK_END) on a small file must be guarded)."""
-    from google_meridian_mcp_server.execution.sync_subprocess_executor import (
-        SyncSubprocessExecutor,
-    )
-
-    logp = tmp_path / "small.log"
-    logp.write_text("hello world")
-
-    assert SyncSubprocessExecutor.tail_log(str(logp)) == "hello world"
+    small = tmp_path / "small.log"
+    small.write_text("hello world")
+    assert SyncSubprocessExecutor.tail_log(str(small)) == "hello world"
 
 
 def test_sweep_stale_entries_removes_old_keeps_new(tmp_path):
@@ -354,18 +313,10 @@ def test_sweep_stale_entries_removes_old_keeps_new(tmp_path):
         os.utime(p, (old_ts, old_ts))
 
     sweep_stale_entries(tmp_path, ttl_seconds=3600)
+    sweep_stale_entries(tmp_path / "does-not-exist", ttl_seconds=3600)
 
     remaining = {p.name for p in tmp_path.iterdir()}
     assert remaining == {"new_workdir", "new-run.log"}
-
-
-def test_sweep_stale_entries_missing_root_is_a_noop(tmp_path):
-    """F10b: a not-yet-created root (e.g. no runs yet) must not raise."""
-    from google_meridian_mcp_server.execution.sync_subprocess_executor import (
-        sweep_stale_entries,
-    )
-
-    sweep_stale_entries(tmp_path / "does-not-exist", ttl_seconds=3600)
 
 
 def test_sweep_stale_entries_ignores_per_entry_errors(tmp_path, monkeypatch):

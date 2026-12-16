@@ -386,29 +386,6 @@ def test_recycles_worker_on_nonzero_rc_or_max_rss_or_max_calls(
     assert ex_calls.total_spawns == 2
 
 
-def test_idle_ttl_reaps_expired_idle_workers_during_reap(pool_factory, tmp_path: Path):
-    marker_dir = tmp_path / "exit_markers"
-    marker_dir.mkdir()
-    reg, ex = pool_factory(
-        max_parallel=1,
-        idle_ttl_seconds=0.1,
-        env_base={"FAKE_EXIT_MARKER_DIR": str(marker_dir)},
-    )
-    res = _submit_and_wait(reg, ex, _make_run("ttl1", model_id="m1"))
-    assert res is not None
-    pid = res["worker_pid"]
-    assert len(ex._idle_slots) == 1
-    log_path = ex._idle_slots[0].log_path
-
-    time.sleep(0.15)
-    ex.pump()
-
-    assert ex._idle_slots == []
-    assert not _pid_alive(pid)
-    assert (marker_dir / f"clean-{pid}").exists()
-    assert not log_path.exists()
-
-
 def test_reap_retains_log_for_dead_idle_worker_and_unlinks_ttl_expired(
     pool_factory, tmp_path: Path
 ):
@@ -416,7 +393,7 @@ def test_reap_retains_log_for_dead_idle_worker_and_unlinks_ttl_expired(
     marker_dir.mkdir()
     reg, ex = pool_factory(
         max_parallel=2,
-        idle_ttl_seconds=0.15,
+        idle_ttl_seconds=0.04,
         env_base={"FAKE_EXIT_MARKER_DIR": str(marker_dir)},
     )
     gate = tmp_path / "reap_gate"
@@ -451,10 +428,11 @@ def test_reap_retains_log_for_dead_idle_worker_and_unlinks_ttl_expired(
     dead_slot.proc.wait(timeout=5)
     assert dead_slot.proc.poll() is not None
 
-    time.sleep(0.2)
+    time.sleep(0.06)
     ex.pump()
 
     assert ex._idle_slots == []
+    assert not _pid_alive(ttl_pid)
     assert dead_log.exists()
     assert not ttl_log.exists()
     assert (marker_dir / f"clean-{ttl_pid}").exists()

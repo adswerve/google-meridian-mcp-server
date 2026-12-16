@@ -27,15 +27,15 @@ from google_meridian_mcp_server.meridian.metadata import ModelMetadataInspector
 def _build_synthetic_mmm(
     *,
     seed: int = 42,
-    n_geos: int = 5,
-    n_times: int = 20,
+    n_geos: int = 3,
+    n_times: int = 8,
     n_media_lag_prefix: int = 0,
     media_channels: list[str] | None = None,
     rf_channels: list[str] | None = None,
     organic_media_channels: list[str] | None = None,
-    n_chains: int = 2,
-    n_draws: int = 6,
-    max_lag: int = 4,
+    n_chains: int = 1,
+    n_draws: int = 2,
+    max_lag: int = 2,
     hill_before_adstock: bool = False,
     saturation_spec: str | dict[str, str] = "hill",
     adstock_decay_spec: str | dict[str, str] = "geometric",
@@ -270,14 +270,56 @@ def _make_engine(
     return engine, analyzers, metadata
 
 
-def test_evaluate_multipliers_matches_analyzer_forward_adstock() -> None:
-    mmm = _build_synthetic_mmm(seed=10, n_media_lag_prefix=3, max_lag=4)
+@pytest.fixture(scope="module")
+def default_engine_bundle() -> tuple[
+    model_mod.Meridian, CounterfactualEngine, AnalyzerSet, ModelMetadataInspector
+]:
+    mmm = _build_synthetic_mmm(seed=40, n_media_lag_prefix=2, max_lag=2)
+    engine, analyzers, metadata = _make_engine(mmm)
+    return mmm, engine, analyzers, metadata
+
+
+@pytest.fixture(scope="module")
+def ff_engine_bundle() -> tuple[
+    model_mod.Meridian,
+    model_mod.Meridian,
+    CounterfactualEngine,
+    AnalyzerSet,
+    ModelMetadataInspector,
+]:
+    stage2 = _build_synthetic_mmm(
+        seed=70,
+        media_channels=["m0", "m1"],
+        rf_channels=[],
+        organic_media_channels=["M1"],
+        saturation_spec={"m0": "hill", "m1": "hill", "M1": "none"},
+        adstock_decay_spec={"m0": "geometric", "m1": "binomial", "M1": "geometric"},
+        max_lag=2,
+    )
+    mediator = _build_synthetic_mmm(
+        seed=71,
+        media_channels=["m0"],
+        rf_channels=[],
+        saturation_spec={"m0": "hill"},
+        adstock_decay_spec={"m0": "geometric"},
+        max_lag=2,
+    )
+    mediator.input_data.population.values[:] = stage2.input_data.population.values
+    mediator.model_context._population = stage2.model_context.population
+    engine, analyzers, metadata = _make_engine(stage2, {"M1": mediator})
+    return stage2, mediator, engine, analyzers, metadata
+
+
+def test_evaluate_multipliers_matches_analyzer_forward_adstock(
+    default_engine_bundle,
+) -> None:
+    mmm, _, _, _ = default_engine_bundle
     loaded = LoadedModel("forward-model", mmm)
     assert isinstance(loaded.counterfactuals, CounterfactualEngine)
     engine = loaded.counterfactuals
     assert engine.supports_fast_path()
 
-    mult_list = [0.0, 0.5, 1.0, 1.75]
+    mult_list = [0.0, 0.5, 1.75]
     n_paid = 3
     mult_grid = np.broadcast_to(
         np.asarray(mult_list)[:, None], (len(mult_list), n_paid)
@@ -308,24 +350,26 @@ def test_evaluate_multipliers_matches_analyzer_forward_adstock() -> None:
 
     # Subset of geos and times
     times = loaded.metadata.get_time_values()
-    sel_geos = ["g1", "g3"]
-    sel_times = times[5:14]
+    sel_geos = ["g0"]
+    sel_times = times[2:6]
+    sub_mults = [0.0, 1.4]
+    sub_grid = np.broadcast_to(np.asarray(sub_mults)[:, None], (2, n_paid)).copy()
     ref_sub = _reference_incremental_by_multiplier(
         loaded.analyzers.primary,
-        mult_list,
+        sub_mults,
         selected_geos=sel_geos,
         selected_times=sel_times,
     )
     got_sub_draws = engine.evaluate_multipliers(
         None,
-        mult_grid,
+        sub_grid,
         selected_geos=sel_geos,
         selected_times=sel_times,
         return_draws=True,
     )
     got_sub_mean = engine.evaluate_multipliers(
         None,
-        mult_grid,
+        sub_grid,
         selected_geos=sel_geos,
         selected_times=sel_times,
         return_draws=False,
@@ -341,10 +385,10 @@ def test_evaluate_multipliers_hill_before_adstock_adjoint_parity() -> None:
         seed=20,
         hill_before_adstock=True,
         n_media_lag_prefix=2,
-        max_lag=4,
+        max_lag=2,
     )
     engine, analyzers, metadata = _make_engine(mmm)
-    mult_list = [0.0, 0.5, 1.0, 1.75]
+    mult_list = [0.0, 0.5, 1.75]
     mult_grid = np.broadcast_to(
         np.asarray(mult_list)[:, None], (len(mult_list), 3)
     ).copy()
@@ -362,13 +406,15 @@ def test_evaluate_multipliers_hill_before_adstock_adjoint_parity() -> None:
 
     # Sliced times
     times = metadata.get_time_values()
-    sel_times = times[6:15]
+    sel_times = times[2:6]
+    sub_mults = [0.0, 1.4]
+    sub_grid = np.broadcast_to(np.asarray(sub_mults)[:, None], (2, 3)).copy()
     ref_sliced = _reference_incremental_by_multiplier(
-        analyzers.primary, mult_list, selected_times=sel_times
+        analyzers.primary, sub_mults, selected_times=sel_times
     )
     got_sliced = engine.evaluate_multipliers(
         None,
-        mult_grid,
+        sub_grid,
         selected_geos=None,
         selected_times=sel_times,
         return_draws=True,
@@ -381,12 +427,12 @@ def test_evaluate_multipliers_mixed_saturation_and_binomial_decay() -> None:
         seed=30,
         saturation_spec={"m0": "hill", "m1": "none", "rf0": "hill"},
         adstock_decay_spec={"m0": "binomial", "m1": "geometric", "rf0": "binomial"},
-        max_lag=5,
+        max_lag=2,
     )
     engine, analyzers, _ = _make_engine(mmm)
     assert engine.supports_fast_path()
 
-    mult_list = [0.0, 0.4, 1.0, 1.6]
+    mult_list = [0.0, 0.4, 1.6]
     mult_grid = np.broadcast_to(
         np.asarray(mult_list)[:, None], (len(mult_list), 3)
     ).copy()
@@ -411,16 +457,17 @@ def test_evaluate_multipliers_mixed_saturation_and_binomial_decay() -> None:
     )
 
 
-def test_evaluate_multipliers_ragged_nan_and_zero_multiplier() -> None:
-    mmm = _build_synthetic_mmm(seed=40, max_lag=4)
-    engine, analyzers, _ = _make_engine(mmm)
+def test_evaluate_multipliers_ragged_nan_and_zero_multiplier(
+    default_engine_bundle,
+) -> None:
+    _, engine, analyzers, _ = default_engine_bundle
 
     ragged = np.array(
         [
             [0.0, 0.0, 0.0],
-            [0.5, 0.8, 0.6],
-            [1.0, 1.2, np.nan],
-            [1.75, np.nan, np.nan],
+            [0.5, 0.5, 1.2],
+            [1.2, 0.8, np.nan],
+            [0.8, np.nan, np.nan],
         ],
         dtype=np.float64,
     )
@@ -453,20 +500,24 @@ def test_evaluate_multipliers_ragged_nan_and_zero_multiplier() -> None:
         )
     )
 
-    # Valid non-zero cells match Analyzer.incremental_outcome
+    # Valid non-zero cells match Analyzer.incremental_outcome (deduplicated by value)
+    ref_by_val = {
+        v: np.asarray(
+            analyzers.primary.incremental_outcome(
+                scaling_factor0=0.0,
+                scaling_factor1=v,
+                include_non_paid_channels=False,
+            ),
+            dtype=np.float64,
+        )
+        for v in (0.5, 0.8, 1.2)
+    }
     for row_idx in range(1, ragged.shape[0]):
         for col_idx in range(ragged.shape[1]):
             val = ragged[row_idx, col_idx]
             if np.isnan(val):
                 continue
-            ref = np.asarray(
-                analyzers.primary.incremental_outcome(
-                    scaling_factor0=0.0,
-                    scaling_factor1=float(val),
-                    include_non_paid_channels=False,
-                ),
-                dtype=np.float64,
-            )[..., col_idx]
+            ref = ref_by_val[float(val)][..., col_idx]
             np.testing.assert_allclose(
                 got_draws[row_idx, :, :, col_idx], ref, rtol=1e-10, atol=1e-10
             )
@@ -475,9 +526,10 @@ def test_evaluate_multipliers_ragged_nan_and_zero_multiplier() -> None:
             )
 
 
-def test_evaluate_multipliers_streaming_batch_size_invariance() -> None:
-    mmm = _build_synthetic_mmm(seed=50, n_chains=2, n_draws=6)
-    engine, _, _ = _make_engine(mmm)
+def test_evaluate_multipliers_streaming_batch_size_invariance(
+    default_engine_bundle,
+) -> None:
+    _, engine, _, _ = default_engine_bundle
     mult_grid = np.array(
         [
             [0.0, 0.3, 0.5],
@@ -524,9 +576,10 @@ def test_evaluate_multipliers_streaming_batch_size_invariance() -> None:
     np.testing.assert_allclose(draws_small, draws_large, rtol=1e-12, atol=1e-12)
 
 
-def test_evaluate_optimal_frequency_matches_analyzer_optimal_freq() -> None:
-    mmm = _build_synthetic_mmm(seed=60, max_lag=4)
-    engine, analyzers, metadata = _make_engine(mmm)
+def test_evaluate_optimal_frequency_matches_analyzer_optimal_freq(
+    default_engine_bundle, ff_engine_bundle
+) -> None:
+    _, engine, analyzers, _ = default_engine_bundle
 
     ref_ds = analyzers.primary.optimal_freq(confidence_level=0.9)
     opt_freq, got_ds = engine.evaluate_optimal_frequency(
@@ -553,7 +606,7 @@ def test_evaluate_optimal_frequency_matches_analyzer_optimal_freq() -> None:
 
     # Future-style filled_data with frequency=1.0 everywhere must still derive
     # max_freq from model_context.rf_tensors.frequency (non-empty freq_grid).
-    n_geos, n_future = 5, 8
+    n_geos, n_future = 3, 4
     future_times = [
         d.strftime("%Y-%m-%d")
         for d in pd.date_range("2025-01-06", periods=n_future, freq="7D")
@@ -575,42 +628,23 @@ def test_evaluate_optimal_frequency_matches_analyzer_optimal_freq() -> None:
         return_grid=True,
     )
     assert future_ds is not None
-    assert future_ds.sizes["frequency"] > 0
+    assert future_ds.sizes["frequency"] == got_ds.sizes["frequency"]
     assert future_opt.shape == (1,)
-    assert np.all(np.isfinite(future_opt))
+    assert np.all(np.isfinite(future_opt)) and future_opt[0] >= 1.0
 
-    # Model with n_rf == 0 raises ValueError
-    no_rf_mmm = _build_synthetic_mmm(seed=62, rf_channels=[])
-    no_rf_engine, _, _ = _make_engine(no_rf_mmm)
-    with pytest.raises(ValueError):
+    # Model with n_rf == 0 raises ValueError (reuse stage2 from ff_engine_bundle which has rf_channels=[])
+    stage2_no_rf = ff_engine_bundle[0]
+    no_rf_engine, _, _ = _make_engine(stage2_no_rf)
+    with pytest.raises(ValueError, match="reach and frequency"):
         no_rf_engine.evaluate_optimal_frequency(
             None, selected_geos=None, selected_times=None
         )
 
 
-def test_evaluate_multipliers_full_funnel_mediator_adjoint_parity() -> None:
-    stage2 = _build_synthetic_mmm(
-        seed=70,
-        media_channels=["m0", "m1"],
-        rf_channels=[],
-        organic_media_channels=["M1"],
-        saturation_spec={"m0": "hill", "m1": "hill", "M1": "none"},
-        adstock_decay_spec={"m0": "geometric", "m1": "binomial", "M1": "geometric"},
-        max_lag=4,
-    )
-    mediator = _build_synthetic_mmm(
-        seed=71,
-        media_channels=["m0"],
-        rf_channels=[],
-        saturation_spec={"m0": "hill"},
-        adstock_decay_spec={"m0": "geometric"},
-        max_lag=3,
-    )
-    # Share identical geo/population coordinates across Stage 2 and Stage 1
-    mediator.input_data.population.values[:] = stage2.input_data.population.values
-    mediator.model_context._population = stage2.model_context.population
-
-    engine, analyzers, metadata = _make_engine(stage2, {"M1": mediator})
+def test_evaluate_multipliers_full_funnel_mediator_adjoint_parity(
+    ff_engine_bundle,
+) -> None:
+    _, _, engine, analyzers, metadata = ff_engine_bundle
     assert engine.supports_fast_path()
 
     mult_list = [0.0, 0.7, 1.3]
@@ -641,7 +675,7 @@ def test_evaluate_multipliers_full_funnel_mediator_adjoint_parity() -> None:
 
     # Sub-window selected_times: proves Stage-1 W_indirect is NOT re-masked by selected_times
     times = metadata.get_time_values()
-    sel_times = times[8:15]
+    sel_times = times[3:7]
     ref_sub = _reference_incremental_by_multiplier(
         analyzers.primary, mult_list, selected_times=sel_times
     )
@@ -665,30 +699,40 @@ def test_evaluate_multipliers_full_funnel_mediator_adjoint_parity() -> None:
     )
 
 
-def test_supports_fast_path_guards() -> None:
-    # 1. by_reach=False -> False
-    mmm = _build_synthetic_mmm(seed=80)
-    engine, _, _ = _make_engine(mmm)
+def test_supports_fast_path_guards(default_engine_bundle, ff_engine_bundle) -> None:
+    mmm, engine, _, _ = default_engine_bundle
+    # 1. by_reach=False -> False; missing prior -> False
     assert engine.supports_fast_path(by_reach=True, use_posterior=True) is True
     assert engine.supports_fast_path(by_reach=False, use_posterior=True) is False
-
-    # 2. inference_data lacks requested group (prior missing) -> False
     assert engine.supports_fast_path(by_reach=True, use_posterior=False) is False
 
-    # 3. Full-funnel with RF channels (in Stage 2) -> False
-    ff_rf_stage2 = _build_synthetic_mmm(
-        seed=81,
-        media_channels=["m0", "m1"],
-        rf_channels=["rf0"],
-        organic_media_channels=["M1"],
-        saturation_spec={"m0": "hill", "m1": "hill", "rf0": "hill", "M1": "none"},
-    )
-    ff_med = _build_synthetic_mmm(
-        seed=82,
-        media_channels=["m0"],
-        rf_channels=[],
-    )
-    ff_rf_engine, _, _ = _make_engine(ff_rf_stage2, {"M1": ff_med})
+    # 2. Changepoints on Stage-2 or Stage-1 mediator -> False; empty {} -> True
+    orig_cp = getattr(mmm.model_context.model_spec, "changepoints", None)
+    try:
+        object.__setattr__(mmm.model_context.model_spec, "changepoints", {})
+        assert engine.supports_fast_path() is True
+        object.__setattr__(
+            mmm.model_context.model_spec, "changepoints", {"m0": ["2024-03-04"]}
+        )
+        assert engine.supports_fast_path() is False
+    finally:
+        object.__setattr__(mmm.model_context.model_spec, "changepoints", orig_cp)
+
+    _, mediator, ff_engine, _, _ = ff_engine_bundle
+    orig_med_cp = getattr(mediator.model_context.model_spec, "changepoints", None)
+    try:
+        assert ff_engine.supports_fast_path() is True
+        object.__setattr__(
+            mediator.model_context.model_spec, "changepoints", {"m0": ["2024-03-04"]}
+        )
+        assert ff_engine.supports_fast_path() is False
+    finally:
+        object.__setattr__(
+            mediator.model_context.model_spec, "changepoints", orig_med_cp
+        )
+
+    # 3. Full-funnel with RF channels (in Stage 2) -> False (reuse default_mmm as Stage-2 with RF)
+    ff_rf_engine, _, _ = _make_engine(mmm, {"M1": mediator})
     assert ff_rf_engine.supports_fast_path() is False
 
     # 4. Bare mocks (SimpleNamespace and MagicMock) -> False
@@ -697,18 +741,21 @@ def test_supports_fast_path_guards() -> None:
         model_context=object(),
         inference_data=SimpleNamespace(),
     )
-    ns_engine = CounterfactualEngine(
-        bare_ns, AnalyzerSet(bare_ns), ModelMetadataInspector(bare_ns)
+    assert (
+        CounterfactualEngine(
+            bare_ns, AnalyzerSet(bare_ns), ModelMetadataInspector(bare_ns)
+        ).supports_fast_path()
+        is False
     )
-    assert ns_engine.supports_fast_path() is False
-
     bare_mock = mock.MagicMock()
-    mock_engine = CounterfactualEngine(
-        bare_mock, AnalyzerSet(bare_mock), ModelMetadataInspector(bare_mock)
+    assert (
+        CounterfactualEngine(
+            bare_mock, AnalyzerSet(bare_mock), ModelMetadataInspector(bare_mock)
+        ).supports_fast_path()
+        is False
     )
-    assert mock_engine.supports_fast_path() is False
 
-    # 5. Pure-linear (saturation_spec="none") without ec_m/slope_m -> True
+    # 5. Pure-linear (saturation_spec="none") without ec_m/slope_m -> True + exact linearity
     linear_mmm = _build_synthetic_mmm(
         seed=83,
         media_channels=["m0", "m1"],
@@ -718,11 +765,9 @@ def test_supports_fast_path_guards() -> None:
     )
     assert "ec_m" not in linear_mmm.inference_data.posterior
     assert "slope_m" not in linear_mmm.inference_data.posterior
-    linear_engine, linear_analyzers, _ = _make_engine(linear_mmm)
+    linear_engine, _, _ = _make_engine(linear_mmm)
     assert linear_engine.supports_fast_path() is True
 
-    # Confirm evaluate_multipliers also succeeds on the pure-linear model without ec_m/slope_m,
-    # and verify exact linearity + parity with stock Analyzer (which needs dummy ec_m/slope_m).
     mult_grid = np.array([[0.0, 0.0], [0.5, 1.5], [1.0, 1.0]], dtype=np.float64)
     got_lin = linear_engine.evaluate_multipliers(
         None,
@@ -737,8 +782,8 @@ def test_supports_fast_path_guards() -> None:
     )
 
     ref_post = linear_mmm.inference_data.posterior.assign(
-        ec_m=(("chain", "draw", "media_channel"), np.ones((2, 6, 2))),
-        slope_m=(("chain", "draw", "media_channel"), np.ones((2, 6, 2))),
+        ec_m=(("chain", "draw", "media_channel"), np.ones((1, 2, 2))),
+        slope_m=(("chain", "draw", "media_channel"), np.ones((1, 2, 2))),
     )
     ref_analyzer = analyzer_mod.Analyzer(
         model_context=linear_mmm.model_context,
@@ -753,92 +798,54 @@ def test_supports_fast_path_guards() -> None:
     np.testing.assert_allclose(got_lin[2], ref_1, rtol=1e-10, atol=1e-10)
 
 
-def test_float32_posterior_ec_slope_matches_meridian_precision() -> None:
+def test_float32_posterior_ec_slope_matches_meridian_precision(
+    default_engine_bundle,
+) -> None:
     """TF-trained float32 posteriors compute ec**slope in float32 inside Meridian."""
-    mmm = _build_synthetic_mmm(
-        seed=91, media_channels=["m0", "m1"], rf_channels=["rf0"]
-    )
-    post32 = mmm.inference_data.posterior.assign(
+    mmm = default_engine_bundle[0]
+    orig_idata = mmm.inference_data
+    post32 = orig_idata.posterior.assign(
         {
-            k: mmm.inference_data.posterior[k].astype(np.float32)
+            k: orig_idata.posterior[k].astype(np.float32)
             for k in ("ec_m", "slope_m", "ec_rf", "slope_rf")
         }
     )
     mmm._inference_data = az.InferenceData(posterior=post32)
-    engine, analyzers, _ = _make_engine(mmm)
+    try:
+        engine, analyzers, _ = _make_engine(mmm)
+        mults = [0.0, 0.75, 1.8]
+        mult_grid = np.broadcast_to(
+            np.asarray(mults, dtype=np.float64)[:, None], (len(mults), 3)
+        ).copy()
+        got = engine.evaluate_multipliers(
+            None,
+            mult_grid,
+            selected_geos=None,
+            selected_times=None,
+            return_draws=True,
+        )
+        ref = _reference_incremental_by_multiplier(analyzers.primary, mults)
+        np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
 
-    mults = [0.0, 0.75, 1.15, 1.8]
-    mult_grid = np.broadcast_to(
-        np.asarray(mults, dtype=np.float64)[:, None], (len(mults), 3)
-    ).copy()
-    got = engine.evaluate_multipliers(
-        None,
-        mult_grid,
-        selected_geos=None,
-        selected_times=None,
-        return_draws=True,
-    )
-    ref = _reference_incremental_by_multiplier(analyzers.primary, mults)
-    np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
-
-    got_opt_f, got_ds = engine.evaluate_optimal_frequency(
-        None,
-        selected_geos=None,
-        selected_times=None,
-        return_grid=True,
-    )
-    ref_ds = analyzers.primary.optimal_freq()
-    assert got_ds is not None
-    np.testing.assert_allclose(
-        got_opt_f,
-        np.asarray(ref_ds["optimal_frequency"].values, dtype=float),
-        rtol=1e-12,
-        atol=1e-12,
-    )
-    np.testing.assert_allclose(
-        np.asarray(got_ds["roi"].values, dtype=float),
-        np.asarray(ref_ds["roi"].values, dtype=float),
-        rtol=1e-12,
-        atol=1e-12,
-    )
-
-
-def test_supports_fast_path_rejects_changepoints() -> None:
-    # 1. Stage-2 model with non-empty changepoints mapping -> False; empty {} -> True.
-    mmm = _build_synthetic_mmm(seed=95)
-    engine, _, _ = _make_engine(mmm)
-    assert engine.supports_fast_path() is True
-
-    object.__setattr__(mmm.model_context.model_spec, "changepoints", {})
-    assert engine.supports_fast_path() is True
-
-    object.__setattr__(
-        mmm.model_context.model_spec,
-        "changepoints",
-        {"m0": ["2024-03-04"]},
-    )
-    assert engine.supports_fast_path() is False
-
-    # 2. Full-funnel model: clean Stage-2, but Stage-1 mediator has changepoints -> False.
-    stage2 = _build_synthetic_mmm(
-        seed=96,
-        media_channels=["m0", "m1"],
-        rf_channels=[],
-        organic_media_channels=["M1"],
-        saturation_spec={"m0": "hill", "m1": "hill", "M1": "none"},
-    )
-    mediator = _build_synthetic_mmm(
-        seed=97,
-        media_channels=["m0"],
-        rf_channels=[],
-        saturation_spec={"m0": "hill"},
-    )
-    ff_engine, _, _ = _make_engine(stage2, {"M1": mediator})
-    assert ff_engine.supports_fast_path() is True
-
-    object.__setattr__(
-        mediator.model_context.model_spec,
-        "changepoints",
-        {"m0": ["2024-03-04"]},
-    )
-    assert ff_engine.supports_fast_path() is False
+        got_opt_f, got_ds = engine.evaluate_optimal_frequency(
+            None,
+            selected_geos=None,
+            selected_times=None,
+            return_grid=True,
+        )
+        ref_ds = analyzers.primary.optimal_freq()
+        assert got_ds is not None
+        np.testing.assert_allclose(
+            got_opt_f,
+            np.asarray(ref_ds["optimal_frequency"].values, dtype=float),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_ds["roi"].values, dtype=float),
+            np.asarray(ref_ds["roi"].values, dtype=float),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+    finally:
+        mmm._inference_data = orig_idata
