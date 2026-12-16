@@ -91,6 +91,8 @@ def test_list_filters_and_never_reads_result(tmp_path):
     reg.create(_run(run_id="n-1", model_id="n"))
     reg.write_state(OptimizationRunState(run_id="m-1", status=RunStatus.COMPLETED))
     reg.write_state(OptimizationRunState(run_id="n-1", status=RunStatus.RUNNING))
+    # Corrupt result.json proves list() never touches result files
+    (tmp_path / "runs" / "m-1" / "result.json").write_text("{not valid json")
     completed = reg.list(status=RunStatus.COMPLETED)
     assert [s.run_id for s in completed] == ["m-1"]
     assert reg.list(model_id="n")[0].run_id == "n-1"
@@ -216,14 +218,14 @@ def test_registry_reads_are_utf8_under_a_non_utf8_locale(tmp_path):
     assert "ROUNDTRIP_OK" in proc.stdout
 
 
-def test_claim_dispatch_is_create_if_absent(tmp_path):
-    """The claim is how two server instances avoid double-launching one run."""
+def test_dispatch_claim_write_and_absent_semantics(tmp_path):
     reg = LocalOptimizationRunRegistry(str(tmp_path))
     reg.create(_run())
+    assert reg.get_dispatch("m-1-abc") is None
+
     d = OptimizationRunDispatch(
         run_id="m-1-abc", claimed_at="2026-09-10T00:00:00+00:00"
     )
-
     assert reg.claim_dispatch(d) is True
     assert reg.claim_dispatch(d) is False  # second caller loses
 
@@ -231,55 +233,42 @@ def test_claim_dispatch_is_create_if_absent(tmp_path):
     assert got.claimed_at == "2026-09-10T00:00:00+00:00"
     assert got.execution_name is None
 
-
-def test_write_dispatch_records_the_execution_name(tmp_path):
-    reg = LocalOptimizationRunRegistry(str(tmp_path))
-    reg.create(_run())
-    d = OptimizationRunDispatch(
-        run_id="m-1-abc", claimed_at="2026-09-10T00:00:00+00:00"
-    )
-    reg.claim_dispatch(d)
-
     reg.write_dispatch(
         d.model_copy(
             update={"execution_name": "projects/p/locations/r/jobs/j/executions/e1"}
         )
     )
-
-    got = reg.get_dispatch("m-1-abc")
-    assert got.execution_name == "projects/p/locations/r/jobs/j/executions/e1"
-    assert got.claimed_at == "2026-09-10T00:00:00+00:00"  # preserved, not reset
-
-
-def test_get_dispatch_is_none_when_never_claimed(tmp_path):
-    reg = LocalOptimizationRunRegistry(str(tmp_path))
-    reg.create(_run())
-    assert reg.get_dispatch("m-1-abc") is None
+    got2 = reg.get_dispatch("m-1-abc")
+    assert got2.execution_name == "projects/p/locations/r/jobs/j/executions/e1"
+    assert got2.claimed_at == "2026-09-10T00:00:00+00:00"
 
 
-def test_config_summary_marks_full_funnel_runs_only():
-    single = _make_run()
-    ff = single.model_copy(update={"funnel": "full_funnel"})
-    assert "full funnel" not in build_config_summary(single)
-    assert build_config_summary(ff) == build_config_summary(single) + " . full funnel"
-
-
-def test_config_summary_marks_full_funnel_future_runs():
-    single = _make_run(
+def test_config_summary_marks_full_funnel_for_historical_and_future_runs():
+    for cfg in (
+        None,
         {
             "kind": "future",
             "scenario": {"type": "fixed_budget"},
             "future": {"start_date": "2026-10-01", "horizon": 4},
-        }
-    )
-    ff = single.model_copy(update={"funnel": "full_funnel"})
-    assert "full funnel" not in build_config_summary(single)
-    assert build_config_summary(ff) == build_config_summary(single) + " . full funnel"
+        },
+    ):
+        single = _make_run(cfg)
+        ff = single.model_copy(update={"funnel": "full_funnel"})
+        assert "full funnel" not in build_config_summary(single)
+        assert (
+            build_config_summary(ff) == build_config_summary(single) + " . full funnel"
+        )
 
 
-@pytest.mark.parametrize(
-    "bad_id",
-    [
+def test_local_registry_rejects_path_traversal_run_ids(tmp_path):
+    reg_root = tmp_path / "registry"
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    victim_file = victim / "important.txt"
+    victim_file.write_text("keep me")
+
+    reg = LocalOptimizationRunRegistry(str(reg_root))
+    for bad_id in (
         "../victim",
         "../../victim",
         "/etc/passwd",
@@ -289,24 +278,15 @@ def test_config_summary_marks_full_funnel_future_runs():
         ".",
         ".hidden",
         "run..escape",
-    ],
-)
-def test_local_registry_rejects_path_traversal_run_ids(tmp_path, bad_id):
-    reg_root = tmp_path / "registry"
-    victim = tmp_path / "victim"
-    victim.mkdir()
-    victim_file = victim / "important.txt"
-    victim_file.write_text("keep me")
-
-    reg = LocalOptimizationRunRegistry(str(reg_root))
-    with pytest.raises(RunNotFoundError):
-        reg.delete(bad_id)
-    with pytest.raises(RunNotFoundError):
-        reg.get_record(bad_id)
-    with pytest.raises(RunNotFoundError):
-        reg.get_state(bad_id)
-    with pytest.raises(RunNotFoundError):
-        reg.get_result(bad_id)
+    ):
+        with pytest.raises(RunNotFoundError):
+            reg.delete(bad_id)
+        with pytest.raises(RunNotFoundError):
+            reg.get_record(bad_id)
+        with pytest.raises(RunNotFoundError):
+            reg.get_state(bad_id)
+        with pytest.raises(RunNotFoundError):
+            reg.get_result(bad_id)
 
     assert victim.is_dir()
     assert victim_file.read_text() == "keep me"

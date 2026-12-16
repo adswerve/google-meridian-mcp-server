@@ -29,6 +29,12 @@ import sys
 from scripts.validation.payloads import extract
 
 
+def _is_error_payload(payload: object) -> bool:
+    return isinstance(payload, dict) and (
+        "error_code" in payload or bool(payload.get("error"))
+    )
+
+
 def normalize_mcp_url(base: str) -> str:
     """Return the streamable-http endpoint URL for a service base URL.
 
@@ -84,7 +90,7 @@ async def _run(
         overview = extract(
             await client.call_tool("get_model_overview", {"model_id": resolved})
         )
-        if not overview or (isinstance(overview, dict) and overview.get("error")):
+        if not overview or _is_error_payload(overview):
             print(f"FAIL: get_model_overview errored: {overview}")
             return 1
         print(f"get_model_overview({resolved}) OK")
@@ -113,7 +119,12 @@ async def _run(
             print(f"FAIL: run_optimization did not return a run_id: {started}")
             return 1
         resolved = started.get("compute_tier_resolved")
-        if resolved != compute_tier:
+        tier_ok = (
+            resolved in ("cloud_cpu", "cloud_gpu")
+            if compute_tier == "auto"
+            else resolved == compute_tier
+        )
+        if not tier_ok:
             print(
                 f"FAIL: requested compute_tier={compute_tier!r} but the server "
                 f"resolved {resolved!r}: {started}"
@@ -141,9 +152,7 @@ async def _run(
                         "get_optimization_result", {"run_id": run_id}
                     )
                 )
-                ok = bool(result) and not (
-                    isinstance(result, dict) and result.get("error")
-                )
+                ok = bool(result) and not _is_error_payload(result)
                 print(
                     f"PASS: cloud optimization completed ({compute_tier})"
                     if ok

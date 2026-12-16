@@ -26,7 +26,7 @@ without one is known-incomplete.
 
 Expected wall-clock: 27 real optimizer subprocess runs per label (13 for
 national-revenue, 14 for geo-revenue) plus ~250 analysis calls across the
-eight fixtures. Tens of minutes per label, six labels.
+seven fixtures. Tens of minutes per label, six labels.
 
 Snapshot envelope (Fix wave 4): each snapshot file on disk is an explicit
 envelope, NOT a bare tool payload:
@@ -109,6 +109,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1247,6 +1248,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv if argv is not None else sys.argv[1:])
+    runs_root: str | None = None
     if args.transport == "inprocess":
         runs_root = tempfile.mkdtemp(prefix=f"baseline-{args.label}-runs-")
         prepare_env(runs_root)
@@ -1259,22 +1261,26 @@ def main(argv: list[str] | None = None) -> int:
             "whatever the deployment configured."
         )
     variant_keys = args.variants or [v.key for v in matrix.fixture_specs()]
-    return asyncio.run(
-        capture(
-            label=args.label,
-            transport=args.transport,
-            url=args.url,
-            variant_keys=variant_keys,
-            tools=args.tools,
-            cases_filter=args.cases,
-            compute_tier=args.compute_tier,
-            force=args.force,
-            out_root=Path(args.out_root),
-            variants_selected=args.variants is not None,
-            poll_timeout=args.poll_timeout,
-            allow_stale_recapture=args.allow_stale_recapture,
+    try:
+        return asyncio.run(
+            capture(
+                label=args.label,
+                transport=args.transport,
+                url=args.url,
+                variant_keys=variant_keys,
+                tools=args.tools,
+                cases_filter=args.cases,
+                compute_tier=args.compute_tier,
+                force=args.force,
+                out_root=Path(args.out_root),
+                variants_selected=args.variants is not None,
+                poll_timeout=args.poll_timeout,
+                allow_stale_recapture=args.allow_stale_recapture,
+            )
         )
-    )
+    finally:
+        if runs_root is not None:
+            shutil.rmtree(runs_root, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -96,3 +96,16 @@ fault, and TypeScript clients were never affected. Fixed by `json_response=True`
 Note that `application/json` replies are not chunked, so Cloud Run's 32 MiB
 non-streaming response limit applies where the SSE path was exempt. The largest real
 payload is ~16 MB, well under it.
+
+## 7. Post-Meridian-2.0 gaps (v0.4.0 – v0.5.0)
+
+- **No drift diffs for Meridian 2.1 / 2.2.2 or v0.5.0 engines.** The drift harness
+  covered Meridian 1.7 → 2.0 and v0.4.0 full-funnel single-model parity
+  (`drift/05-full-funnel.md`), not the Meridian 2.2.2 upgrade or the v0.5.0
+  vectorized compute engines and warm worker pools. Those are backed instead by the
+  real-model numerical parity/perf integration suites (`test_compute_parity_and_perf.py`,
+  `test_optimization_parity_and_perf.py`) and `live_validate` (`178 passed, 0 failed`).
+- **Full-funnel fixture coverage.** Live validation exercises one geo revenue
+  full-funnel fixture (`geo-full-funnel`). National full-funnel, KPI-only full-funnel,
+  reach-and-frequency full-funnel, and negative brand-equity rest are covered by unit
+  tests rather than end-to-end fitted fixtures.

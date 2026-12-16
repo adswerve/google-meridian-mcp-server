@@ -189,7 +189,7 @@ async def test_lifespan_polls_the_optimization_queue_and_stops_on_exit(
     """The poller is only worth anything if process start reaches it: this
     drives the real lifespan, not pump_queue_forever directly."""
     monkeypatch.setattr(
-        server, "load_config", lambda: _runtime_config("local", poll_interval=0.01)
+        server, "load_config", lambda: _runtime_config("local", poll_interval=0.005)
     )
     monkeypatch.setattr(
         server, "build_discovery_cache", mock.Mock(return_value=object())
@@ -201,37 +201,29 @@ async def test_lifespan_polls_the_optimization_queue_and_stops_on_exit(
     async with server._lifespan(SimpleNamespace()):
         await wait_for_calls(executor, 2)
 
-    await asyncio.sleep(0.05)  # let any in-flight pump thread finish
+    await asyncio.sleep(0.015)  # let any in-flight pump thread finish
     settled = executor.calls
-    await asyncio.sleep(0.2)
+    await asyncio.sleep(0.04)
     assert executor.calls == settled
 
 
-def test_run_server_uses_stdio_transport(monkeypatch: pytest.MonkeyPatch):
+def test_run_server_selects_stdio_or_http_transport(monkeypatch: pytest.MonkeyPatch):
     run = mock.Mock()
+    monkeypatch.setattr(server.mcp, "run", run)
+
     monkeypatch.setattr(
         server, "load_config", lambda: SimpleNamespace(transport="stdio")
     )
-    monkeypatch.setattr(server.mcp, "run", run)
-
     server.run_server()
-
     run.assert_called_once_with(transport="stdio")
 
-
-def test_run_server_uses_http_transport_and_env_host_port(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    run = mock.Mock()
+    run.reset_mock()
     monkeypatch.setattr(
         server, "load_config", lambda: SimpleNamespace(transport="streamable-http")
     )
-    monkeypatch.setattr(server.mcp, "run", run)
     monkeypatch.setenv("MCP_HOST", "127.0.0.1")
     monkeypatch.setenv("PORT", "9000")
-
     server.run_server()
-
     run.assert_called_once_with(
         transport="http",
         host="127.0.0.1",
@@ -263,17 +255,18 @@ def test_http_transport_is_stateless_by_default():
 
 
 @pytest.mark.usefixtures("no_stateless_override")
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [("false", False), ("0", False), ("true", True), ("1", True)],
-)
 def test_stateless_http_honours_explicit_env_override(
-    monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setenv("FASTMCP_STATELESS_HTTP", value)
-
-    assert server.stateless_http_enabled() is expected
-    assert server.http_app_options()["stateless_http"] is expected
+    for value, expected in [
+        ("false", False),
+        ("0", False),
+        ("true", True),
+        ("1", True),
+    ]:
+        monkeypatch.setenv("FASTMCP_STATELESS_HTTP", value)
+        assert server.stateless_http_enabled() is expected
+        assert server.http_app_options()["stateless_http"] is expected
 
 
 def test_stateless_http_override_in_working_directory_env_file(

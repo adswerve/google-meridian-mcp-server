@@ -13,6 +13,16 @@ from scripts.validation import capture_baseline as cb
 from scripts.validation.matrix import ToolCase, fixture_specs
 
 CASE = ToolCase("get_channel_summary", "roi", {}, frozenset(), "service")
+_CACHED_SRC_TREE_HASH: str | None = None
+
+
+@pytest.fixture(autouse=True)
+def _cache_src_tree_hash(monkeypatch):
+    """Hash src/ once per module instead of re-reading every .py file per test."""
+    global _CACHED_SRC_TREE_HASH
+    if _CACHED_SRC_TREE_HASH is None:
+        _CACHED_SRC_TREE_HASH = cb.src_tree_hash()
+    monkeypatch.setattr(cb, "src_tree_hash", lambda: _CACHED_SRC_TREE_HASH)
 
 
 class _Result:

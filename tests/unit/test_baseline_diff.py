@@ -13,127 +13,82 @@ def verdicts(a, b):
     return sorted(finding.verdict for finding in db.compare(a, b))
 
 
-def test_identical_payloads_produce_no_findings():
+def test_structural_and_type_diff_rules():
     payload = {"columns": ["a"], "rows": [[1.0]], "row_count": 1}
     assert db.compare(payload, payload) == []
 
+    # Added / removed keys
+    added = db.compare({"a": 1}, {"a": 1, "b": 2})
+    assert [f.verdict for f in added] == ["FAIL"] and added[0].pointer == "/b"
+    removed = db.compare({"a": 1, "b": 2}, {"a": 1})
+    assert [f.verdict for f in removed] == ["FAIL"] and removed[0].pointer == "/b"
 
-def test_added_key_is_structural_fail():
-    findings = db.compare({"a": 1}, {"a": 1, "b": 2})
-    assert [f.verdict for f in findings] == ["FAIL"]
-    assert findings[0].pointer == "/b"
+    # Reordered columns & row list length change
+    assert verdicts(
+        {"columns": ["channel", "mean"]}, {"columns": ["mean", "channel"]}
+    ) == [
+        "FAIL",
+        "FAIL",
+    ]
+    len_change = db.compare({"rows": [[1.0]]}, {"rows": [[1.0], [2.0]]})
+    assert len_change[0].verdict == "FAIL" and "length" in len_change[0].detail
 
+    # Identity count fields compare exactly (even nested /time/count)
+    for field in ("row_count", "size_score", "count", "geo_count", "total_channels"):
+        assert db.compare({field: 100}, {field: 100}) == []
+        f = db.compare({field: 2185}, {field: 2186})
+        assert [x.verdict for x in f] == ["FAIL"] and "identity" in f[0].detail
+    nested = db.compare({"time": {"count": 52}}, {"time": {"count": 53}})
+    assert [f.verdict for f in nested] == ["FAIL"] and nested[
+        0
+    ].pointer == "/time/count"
 
-def test_removed_key_is_structural_fail():
-    findings = db.compare({"a": 1, "b": 2}, {"a": 1})
-    assert [f.verdict for f in findings] == ["FAIL"]
-
-
-def test_reordered_columns_are_structural_fail():
-    a = {"columns": ["channel", "mean"]}
-    b = {"columns": ["mean", "channel"]}
-    assert verdicts(a, b) == ["FAIL", "FAIL"]
-
-
-def test_row_list_length_change_is_structural_fail():
-    findings = db.compare({"rows": [[1.0]]}, {"rows": [[1.0], [2.0]]})
-    assert findings[0].verdict == "FAIL"
-    assert "length" in findings[0].detail
-
-
-def test_row_count_off_by_one_is_FAIL_not_a_passing_rounding_error():
-    """Spec 7.3 classifies a changed row_count as structural. Through a
-    relative float tolerance, 2185 -> 2186 is 4.6e-4 and would PASS."""
-    findings = db.compare({"row_count": 2185}, {"row_count": 2186})
-    assert [f.verdict for f in findings] == ["FAIL"]
-    assert "identity" in findings[0].detail
-
-
-@pytest.mark.parametrize(
-    "field", ["row_count", "size_score", "count", "geo_count", "total_channels"]
-)
-def test_every_identity_field_compares_exactly(field):
-    assert db.compare({field: 100}, {field: 100}) == []
-    assert [f.verdict for f in db.compare({field: 100}, {field: 101})] == ["FAIL"]
-
-
-def test_time_count_is_an_identity_even_though_it_is_nested():
-    findings = db.compare({"time": {"count": 52}}, {"time": {"count": 53}})
-    assert [f.verdict for f in findings] == ["FAIL"]
-    assert findings[0].pointer == "/time/count"
-
-
-def test_int_to_float_is_a_type_change():
-    findings = db.compare({"mean": 4}, {"mean": 4.0})
-    assert [f.verdict for f in findings] == ["FAIL"]
-    assert "type changed" in findings[0].detail
-
-
-def test_number_to_null_is_structural_fail():
+    # Type changes & error envelopes
+    int_flt = db.compare({"mean": 4}, {"mean": 4.0})
+    assert [f.verdict for f in int_flt] == ["FAIL"] and "type changed" in int_flt[
+        0
+    ].detail
     assert verdicts({"mean": 1.0}, {"mean": None}) == ["FAIL"]
-
-
-def test_number_to_string_is_structural_fail():
     assert verdicts({"mean": 1.0}, {"mean": "1.0"}) == ["FAIL"]
-
-
-def test_error_code_change_is_structural_fail():
-    findings = db.compare(
+    err_chg = db.compare(
         {"error_code": "metric_not_supported"}, {"error_code": "missing_model_data"}
     )
-    assert findings[0].verdict == "FAIL"
-
-
-def test_valid_becoming_an_error_is_structural_fail():
+    assert [f.verdict for f in err_chg] == ["FAIL"] and err_chg[
+        0
+    ].pointer == "/error_code"
     assert verdicts({"rows": []}, {"error_code": "boom"}) == ["FAIL", "FAIL"]
 
 
-def test_numeric_drift_within_tolerance_passes():
+def test_numeric_tolerance_floor_sign_flip_and_ci_ordering():
     assert db.compare({"mean": 1.0}, {"mean": 1.0 + 5e-4}) == []
-
-
-def test_numeric_drift_over_tolerance_is_review():
-    findings = db.compare({"mean": 1.0}, {"mean": 1.01})
-    assert [f.verdict for f in findings] == ["REVIEW"]
-
-
-def test_absolute_floor_suppresses_tiny_magnitude_noise():
-    """1e-12 -> 2e-12 is 100% relative drift and must NOT be reported."""
+    assert [f.verdict for f in db.compare({"mean": 1.0}, {"mean": 1.01})] == ["REVIEW"]
+    # Absolute floor suppresses tiny magnitude noise and sub-floor sign flips
     assert db.compare({"mean": 1e-12}, {"mean": 2e-12}) == []
-
-
-def test_sign_flip_above_the_floor_is_review():
-    findings = db.compare({"mean": 1e-6}, {"mean": -1e-6})
-    assert findings and findings[0].verdict == "REVIEW"
-    assert "sign" in findings[0].detail
-
-
-def test_sign_flip_below_the_floor_is_suppressed():
-    """get_model_fit residuals hover at zero and flip sign as float noise; the
-    floor exists precisely to stop that blocking a gate."""
     assert db.compare({"residual": 1e-15}, {"residual": -1e-15}) == []
+    flip = db.compare({"mean": 1e-6}, {"mean": -1e-6})
+    assert [f.verdict for f in flip] == ["REVIEW"] and "sign" in flip[0].detail
 
-
-def test_broken_ci_ordering_in_columnar_rows_is_review():
-    payload = {
-        "columns": ["channel", "ci_lo", "mean", "ci_hi"],
-        "rows": [["tv", 3.0, 2.0, 1.0]],
-    }
-    findings = db.ci_findings(payload)
-    assert findings and findings[0].verdict == "REVIEW"
-
-
-def test_well_ordered_ci_produces_nothing():
-    payload = {
-        "columns": ["channel", "ci_lo", "mean", "ci_hi"],
-        "rows": [["tv", 1.0, 2.0, 3.0]],
-    }
-    assert db.ci_findings(payload) == []
-
-
-def test_broken_ci_ordering_in_object_rows_is_review():
-    payload = {"allocation": [{"ci_lo": 5.0, "mean": 1.0, "ci_hi": 2.0}]}
-    assert db.ci_findings(payload)[0].verdict == "REVIEW"
+    # CI ordering in columnar and object rows
+    assert (
+        db.ci_findings(
+            {
+                "columns": ["channel", "ci_lo", "mean", "ci_hi"],
+                "rows": [["tv", 1.0, 2.0, 3.0]],
+            }
+        )
+        == []
+    )
+    col_bad = db.ci_findings(
+        {
+            "columns": ["channel", "ci_lo", "mean", "ci_hi"],
+            "rows": [["tv", 3.0, 2.0, 1.0]],
+        }
+    )
+    assert col_bad and col_bad[0].verdict == "REVIEW"
+    obj_bad = db.ci_findings(
+        {"allocation": [{"ci_lo": 5.0, "mean": 1.0, "ci_hi": 2.0}]}
+    )
+    assert obj_bad and obj_bad[0].verdict == "REVIEW"
 
 
 # The four case-dict keys where backend/meridian_version are structurally
@@ -158,128 +113,82 @@ _REAL_ENVELOPE_KEYS = (None, "submit", "status", "reused", "status_after_delete"
 _ENVELOPE_KEYS_WITHOUT_BACKEND = ("result", "listing", "deleted", "canceled")
 
 
-@pytest.mark.parametrize("envelope_key", _REAL_ENVELOPE_KEYS)
-def test_removed_backend_is_acknowledged_at_every_real_pointer_shape(envelope_key):
-    """`backend` is a direct key of the dict returned by both
-    optimization_service.py's `_submit_envelope` (~line 258) and
-    `get_status` (~line 283) -- and those dicts land UNCHANGED one level
-    inside the composite case dict capture_baseline.py actually snapshots
-    (see _REAL_ENVELOPE_KEYS above), never at a bare payload root. This
-    parametrization is what pins the anchor: it FAILS if the match is too
-    narrow (e.g. root-only, the fix-wave-1 regression) OR too wide (e.g. the
-    original depth-crossing glob)."""
-    if envelope_key is None:
-        a, b = {"backend": "jax", "run_id": "x"}, {"run_id": "x"}
-        pointer = "/backend"
-    else:
-        a = {envelope_key: {"backend": "jax", "run_id": "x"}}
-        b = {envelope_key: {"run_id": "x"}}
-        pointer = f"/{envelope_key}/backend"
-    findings = db.compare(a, b)
-    assert [f.verdict for f in findings] == ["ACKNOWLEDGED"], (envelope_key, findings)
-    assert "backend" in findings[0].detail
-    assert findings[0].pointer == pointer
+def test_backend_and_meridian_version_acknowledged_only_at_real_envelope_shapes():
+    for envelope_key in _REAL_ENVELOPE_KEYS:
+        if envelope_key is None:
+            a_b, b_b, p_b = (
+                {"backend": "jax", "run_id": "x"},
+                {"run_id": "x"},
+                "/backend",
+            )
+            a_v, b_v, p_v = (
+                {"run_id": "x"},
+                {"run_id": "x", "meridian_version": "2.0.0"},
+                "/meridian_version",
+            )
+        else:
+            a_b, b_b, p_b = (
+                {envelope_key: {"backend": "jax", "run_id": "x"}},
+                {envelope_key: {"run_id": "x"}},
+                f"/{envelope_key}/backend",
+            )
+            a_v, b_v, p_v = (
+                {envelope_key: {"run_id": "x"}},
+                {envelope_key: {"run_id": "x", "meridian_version": "2.0.0"}},
+                f"/{envelope_key}/meridian_version",
+            )
+        fb = db.compare(a_b, b_b)
+        assert (
+            [f.verdict for f in fb] == ["ACKNOWLEDGED"]
+            and fb[0].pointer == p_b
+            and "backend" in fb[0].detail
+        )
+        fv = db.compare(a_v, b_v)
+        assert [f.verdict for f in fv] == ["ACKNOWLEDGED"] and fv[0].pointer == p_v
+
+    for envelope_key in _ENVELOPE_KEYS_WITHOUT_BACKEND:
+        fb = db.compare(
+            {envelope_key: {"backend": "jax", "run_id": "x"}},
+            {envelope_key: {"run_id": "x"}},
+        )
+        assert [f.verdict for f in fb] == ["FAIL"] and fb[
+            0
+        ].pointer == f"/{envelope_key}/backend"
+        fv = db.compare(
+            {envelope_key: {"run_id": "x"}},
+            {envelope_key: {"run_id": "x", "meridian_version": "2.0.0"}},
+        )
+        assert [f.verdict for f in fv] == ["FAIL"] and fv[
+            0
+        ].pointer == f"/{envelope_key}/meridian_version"
+
+    # Unrelated keys, error-envelope /details/backend, and deeper nesting must FAIL
+    assert [
+        f.verdict for f in db.compare({"submit": {}}, {"submit": {"surprise": 1}})
+    ] == ["FAIL"]
+    err_b = db.compare({"details": {"backend": "jax"}}, {"details": {}})
+    assert [f.verdict for f in err_b] == ["FAIL"] and err_b[
+        0
+    ].pointer == "/details/backend"
+    assert [
+        f.verdict
+        for f in db.compare(
+            {"submit": {"nested": {"backend": "jax"}}}, {"submit": {"nested": {}}}
+        )
+    ] == ["FAIL"]
 
 
-@pytest.mark.parametrize("envelope_key", _REAL_ENVELOPE_KEYS)
-def test_added_meridian_version_is_acknowledged_at_every_real_pointer_shape(
-    envelope_key,
-):
-    if envelope_key is None:
-        a, b = {"run_id": "x"}, {"run_id": "x", "meridian_version": "2.0.0"}
-        pointer = "/meridian_version"
-    else:
-        a = {envelope_key: {"run_id": "x"}}
-        b = {envelope_key: {"run_id": "x", "meridian_version": "2.0.0"}}
-        pointer = f"/{envelope_key}/meridian_version"
-    findings = db.compare(a, b)
-    assert [f.verdict for f in findings] == ["ACKNOWLEDGED"], (envelope_key, findings)
-    assert findings[0].pointer == pointer
-
-
-@pytest.mark.parametrize("envelope_key", _ENVELOPE_KEYS_WITHOUT_BACKEND)
-def test_backend_removed_under_an_envelope_key_that_never_carries_it_is_not_acknowledged(
-    envelope_key,
-):
-    """Minor 2 (fix wave 3): result/listing/deleted/canceled never
-    structurally carry backend -- a `backend` key appearing there anyway is
-    a real, unrelated drift (or a hypothetical future field) and must not
-    be silently waved through just because it sits under a key some OTHER
-    case dict happens to use."""
-    a = {envelope_key: {"backend": "jax", "run_id": "x"}}
-    b = {envelope_key: {"run_id": "x"}}
-    findings = db.compare(a, b)
-    assert [f.verdict for f in findings] == ["FAIL"], (envelope_key, findings)
-    assert findings[0].pointer == f"/{envelope_key}/backend"
-
-
-@pytest.mark.parametrize("envelope_key", _ENVELOPE_KEYS_WITHOUT_BACKEND)
-def test_meridian_version_added_under_an_envelope_key_that_never_carries_it_is_not_acknowledged(
-    envelope_key,
-):
-    a = {envelope_key: {"run_id": "x"}}
-    b = {envelope_key: {"run_id": "x", "meridian_version": "2.0.0"}}
-    findings = db.compare(a, b)
-    assert [f.verdict for f in findings] == ["FAIL"], (envelope_key, findings)
-    assert findings[0].pointer == f"/{envelope_key}/meridian_version"
-
-
-def test_an_unrelated_added_key_is_still_a_fail():
-    findings = db.compare({"a": 1}, {"a": 1, "surprise": 2})
-    assert [f.verdict for f in findings] == ["FAIL"]
-
-
-def test_an_unrelated_key_under_a_known_envelope_key_is_still_a_fail():
-    """Being nested under a known envelope key (e.g. `submit`) acknowledges
-    ONLY backend/meridian_version -- not anything else that happens to sit
-    next to them."""
-    findings = db.compare({"submit": {}}, {"submit": {"surprise": 1}})
-    assert [f.verdict for f in findings] == ["FAIL"]
-
-
-def test_backend_key_nested_in_an_error_envelope_is_not_acknowledged():
-    """IMPORTANT 3 regression: the original glob (`*/backend`, `fnmatch`'s
-    `*` crosses `/`) matched `backend` at ANY depth, including
-    domain/errors.py's unrelated `backend` key inside an error envelope's
-    `details` (e.g. pointer /details/backend for ModelNotFoundError/
-    BackendUnavailableError/AuthenticationFailedError) -- a silent-PASS
-    vector for a real drift in a completely different, agent-visible
-    contract. `details` is not one of capture_baseline.py's known envelope
-    keys, so this must still FAIL."""
-    findings = db.compare({"details": {"backend": "jax"}}, {"details": {}})
-    assert [f.verdict for f in findings] == ["FAIL"]
-    assert findings[0].pointer == "/details/backend"
-
-
-def test_backend_two_levels_under_a_known_envelope_key_is_not_acknowledged():
-    """The match is depth-limited to exactly one level under a known
-    envelope key (or the root) -- not an arbitrary-depth walk. This is what
-    makes '/error/details/backend'-shaped pointers safe in general, not
-    just the one case above."""
-    findings = db.compare(
-        {"submit": {"nested": {"backend": "jax"}}}, {"submit": {"nested": {}}}
-    )
-    assert [f.verdict for f in findings] == ["FAIL"]
-
-
-def test_exit_code_is_one_on_any_fail_or_review():
+def test_exit_code_and_manifest_gate():
     assert db.exit_code([db.Finding("PASS", "/a", "")]) == 0
     assert db.exit_code([db.Finding("ACKNOWLEDGED", "/a", "")]) == 0
     assert db.exit_code([db.Finding("REVIEW", "/a", "")]) == 1
     assert db.exit_code([db.Finding("FAIL", "/a", "")]) == 1
 
-
-def test_manifest_gate_blocks_a_fixture_change_by_default():
     a = {"fixtures": {"m": {"files": {"model.binpb": "aaa"}}}}
     b = {"fixtures": {"m": {"files": {"model.binpb": "bbb"}}}}
     with pytest.raises(SystemExit, match="--allow-fixture-change"):
         db.check_manifests(a, b, allow_fixture_change=False)
-
-
-def test_manifest_gate_passes_when_explicitly_allowed():
-    a = {"fixtures": {"m": {"files": {"model.binpb": "aaa"}}}}
-    b = {"fixtures": {"m": {"files": {"model.binpb": "bbb"}}}}
-    db.check_manifests(a, b, allow_fixture_change=True)  # must not raise
+    db.check_manifests(a, b, allow_fixture_change=True)
 
 
 # --- Context items 4 and 5: known_racy_fields and headline structural

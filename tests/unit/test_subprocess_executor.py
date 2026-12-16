@@ -2,7 +2,6 @@ import asyncio
 import io
 import json
 import subprocess
-import time
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -489,17 +488,16 @@ def test_lone_restart_launches_a_queued_run_instead_of_failing_it(tmp_path):
 
 def test_lone_restart_fails_a_running_run_once_its_heartbeat_goes_stale(tmp_path):
     """A RUNNING run with a fresh heartbeat is not failed at startup (a live
-    peer may own it), but it is not stranded either: once its heartbeat goes
-    stale, a later pump() fails it."""
+    peer may own it), but once its heartbeat goes stale a later pump() fails it."""
     reg = LocalOptimizationRunRegistry(str(tmp_path))
     reg.create(_run("a"))
     _beat(reg, "a", _now())
 
-    ex = _FakeLocalExecutor(reg, max_parallel=2, heartbeat_stale_seconds=1)
+    ex = _FakeLocalExecutor(reg, max_parallel=2, heartbeat_stale_seconds=60)
     ex.reconcile_orphans()
     assert reg.get_state("a").status == RunStatus.RUNNING
 
-    time.sleep(1.2)  # the dead worker writes no more heartbeats
+    _beat(reg, "a", _LONG_AGO)
     ex.pump()
 
     state = reg.get_state("a")

@@ -1,5 +1,10 @@
 # Full-funnel performance on Google's simulated data
 
+> **Historical baseline note:** Measured on Meridian 2.1.0 with pre-v0.5.0 cold per-call
+> subprocesses (every call reloaded both stage models). v0.5.0 introduced `WarmWorkerPool`
+> with LRU model caching, vectorized compute engines, and Meridian 2.2.2; re-run
+> `scripts/qa/full_funnel_perf.py` for current warm latencies.
+
 **Date:** 2026-09-29. **Verdict:** every analysis call finished in 5.2-7.7 s, far under the
 escalation threshold; both optimizers finished in about 30 s. No mitigation was needed or attempted.
 

@@ -1,4 +1,4 @@
-# Google Meridian MCP Server [v0.4.0]
+# Google Meridian MCP Server [v0.5.0]
 
 FastMCP server exposing a focused set of Google Meridian model-analysis and budget-optimization tools for agents.
 
@@ -319,7 +319,7 @@ GCS_MODELS_PREFIX=models/
 
 ### Tool surface
 
-Every tool is annotated as read-only and uses typed parameters with documented validation metadata so the generated schema is stricter and easier for agents to call correctly.
+Read-only analysis and inspection tools are annotated as read-only, and every tool uses typed parameters with documented validation metadata so the generated schema is stricter and easier for agents to call correctly.
 
 **Response envelope**
 
@@ -441,8 +441,8 @@ A misnamed mediator file never falls back to another error: it is always `invali
 - **The mediator's input series is inert** for `get_spend_scenario` and response curves, as for any organic channel: stage 1 predicts it, it is not a lever.
 - **No credible intervals** on the direct / indirect / brand-equity split.
 - **National full-funnel models** use the same code path, but no fixture covers them.
-- **Meridian pin.** `google-meridian` is pinned `>=2.1,<2.2`, because the vendored analyzer uses Meridian internals; widen only after re-vendoring and re-running the guard tests.
-- **Cost.** Full-funnel calls cost several times more than single-model calls, and every analysis call reloads all stage files in a fresh worker.
+- **Meridian pin.** `google-meridian` is pinned `>=2.2.2,<2.3`, because the vendored analyzer uses Meridian internals; widen only after re-vendoring and re-running the guard tests.
+- **Cost.** Full-funnel calls cost several times more than single-model calls, though the persistent warm analysis worker pool caches loaded models across calls (bounded by `WORKER_MAX_LOADED_MODELS`) instead of reloading every stage file on every request.
 - **Cached calls depend on discovery.** Result-cache hits look up the model's `model_version` through discovery on every call. Once the discovery TTL has expired, a storage or backend outage therefore fails even cached calls with `backend_unavailable`, and an unknown model id triggers one rediscovery per call.
 
 ### Terraform variables
@@ -478,16 +478,17 @@ The service's request `timeout` is derived as `analysis_worker_timeout + 30s`, s
 drift and a worker timeout always reaches the client as an actionable `worker_timeout` envelope
 rather than a dropped connection.
 
-**Analysis concurrency is the operator's job.** The server imposes no in-process limit on
-concurrent analysis requests — the semaphore and `ANALYSIS_MAX_PARALLEL` are gone, and
-concurrency is now a deployment policy, not a library one. Peak memory is therefore N concurrent
-requests × (framework + full model); sizing that is the operator's responsibility. On Cloud Run
-the backpressure knob is `max_instance_request_concurrency` on the service, which this stack
-leaves **unset** — so Cloud Run's default of 80 requests per instance applies, against
-`max_instance_count = 2` (`cloud_run_service.tf:12-13`). An operator who wants a bound should set
-that field; it is the right layer for it. `OPTIMIZATION_MAX_PARALLEL` (`optimization_max_parallel`
-above) is the contrast: it is the only in-process concurrency bound left, and it bounds
-optimization *worker launches*, not analysis requests.
+**Analysis worker pool & concurrency.** Analysis calls run on an in-process `WarmWorkerPool`
+with model-affinity routing, bounded by `ANALYSIS_POOL_SIZE` (default `2`). Each warm worker
+caches up to `WORKER_MAX_LOADED_MODELS` (default `3`) models in an LRU cache, pre-warms at
+startup (`ANALYSIS_POOL_PREWARM`, default `true`), and recycles after `WORKER_MAX_CALLS`
+(default `100`) or `WORKER_MAX_RSS_MIB` (default `2048`). Peak memory scales with
+`ANALYSIS_POOL_SIZE` × (framework + cached models), so size `server_memory` accordingly. On
+Cloud Run, `max_instance_request_concurrency` is left unset (default 80) against
+`max_instance_count = 2` (`cloud_run_service.tf:12-13`), so concurrent analysis requests beyond
+`ANALYSIS_POOL_SIZE` queue for a warm worker slot rather than spawning unbounded processes.
+`OPTIMIZATION_MAX_PARALLEL` (`optimization_max_parallel` above) separately bounds optimization
+*worker launches* per instance.
 
 ### Worker environment contract
 
@@ -526,7 +527,10 @@ starts, and executions already in flight are re-adopted rather than relaunched.
 `OPTIMIZATION_MAX_PARALLEL` bounds concurrent job launches per instance, so a
 submission over the cap waits rather than failing.
 
-On the `local` tier a worker dies with its server. After a restart, a queued run
+On the `local` tier a lazy warm optimization worker pool reuses loaded models
+and cached optimization grids across runs (recycled after
+`OPTIMIZATION_WORKER_IDLE_TTL_SECONDS`, default `600`, or `WORKER_MAX_CALLS` /
+`WORKER_MAX_RSS_MIB`), and workers die with their server. After a restart, a queued run
 that never started is queued again; a run whose worker had started is failed
 (`worker_lost`) once its heartbeat is more than 60 s old. A starting instance
 does not fail a run that another live instance sharing the same registry is
@@ -602,4 +606,4 @@ CLOUD_SMOKE=1 COMPUTE_TIER=cloud_cpu MODEL_ID=<model_id> uv run python -m script
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+BSD 3-Clause — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
