@@ -1,11 +1,10 @@
 # Reports
 
-This directory is the evidence behind a major dependency upgrade to this server: Meridian
-1.7 → 2.0, which came bundled with a backend change (TensorFlow → JAX, 64-bit precision). An
-MCP server exists to hand an AI agent real marketing-mix-model numbers, so a dependency bump
-is only trustworthy if it can be shown not to have silently changed those numbers. These
-reports are that check, kept here so a reader can verify the upgrade's behavior directly
-rather than take it on faith.
+This directory holds committed verification evidence for this server — starting with the
+Meridian 1.7 → 2.0 upgrade (TensorFlow → JAX, 64-bit precision) and continuing through
+full-funnel support and durable Cloud Run queue verification. An MCP server exists to hand an
+AI agent real marketing-mix-model numbers, so major engine or architecture changes are only
+trustworthy when backed by reproducible evidence kept here.
 
 **Start with `verification-gaps.md` if you read one file.** It records what this evidence does
 *not* cover, so nobody infers more coverage from the reports below than they actually provide.
@@ -32,14 +31,13 @@ then diffs two labels leaf-by-leaf with numeric tolerances. Each report is one s
 - `04-cloud-vs-local.md` — a deployed Cloud Run service compared against a local run, plus a
   documented `get_training_data` delivery limitation (see its "Update" section for what a
   later, more precise experiment found).
+- `05-full-funnel.md` — v0.4.0 full-funnel regression check across all single-model fixtures
+  (`PASS`, 154 acknowledged schema additions, zero regressions).
 - `07-refit-notes.md` — notes from rebuilding the validation fixtures under Meridian 2.0 on
   JAX.
 
 ## Removed-capability records
 
-- `cross-backend-gate-removed.md` — why an integration gate that used to prove a model fitted
-  on one backend could still be optimized on another was deleted rather than repaired, once
-  only one backend remained.
 - `pkl-format-removed.md` — why `.pkl` model support was dropped rather than migrated:
   Meridian 2.0 on JAX cannot run inference on a pickle saved under TensorFlow.
 
@@ -47,14 +45,9 @@ then diffs two labels leaf-by-leaf with numeric tolerances. Each report is one s
 
 - `geox-calibration-findings.md` — a findings-only spike into Meridian's GeoX /
   channel-calibration review tooling; no production code changed.
-- `skills-audit.md` — every behavioral claim in the bundled `skills/meridian-analyst/` skill,
-  checked against a live server call rather than just read for plausibility.
-- `weekly-optimization-grid-measurements.md` — the measurements behind the compute-tier sizing
-  grid in the README's "Which tier does `auto` pick?" section.
-- `full-funnel-performance.md` — one timed call per tool plus a historical and a future
-  optimization on Google's simulated full-funnel data (20 geos x 156 weeks), with peak memory
-  and the machine used. Every analysis call finished in under 8 s, against a 150 s escalation
-  threshold; produced by `scripts/qa/full_funnel_perf.py`.
+- `full-funnel-performance.md` — pre-v0.5.0 cold-worker baseline (Meridian 2.1.0): one timed
+  call per tool plus a historical and a future optimization on Google's simulated full-funnel
+  data (20 geos x 156 weeks), produced by `scripts/qa/full_funnel_perf.py`.
 
 ## Optimization queue durability
 

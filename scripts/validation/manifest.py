@@ -126,8 +126,8 @@ def build_manifest(
         "worker_env": {key: worker_env.get(key) for key in _RECORDED_ENV_KEYS},
         # NEW (does not feed capture_env): the backend explicitly forced onto
         # the fixture PROBE, mirroring how the real analysis/optimization
-        # workers resolve MERIDIAN_BACKEND (server.py's env_base / worker.py's
-        # setdefault, both defaulting to "tensorflow"). This is what makes
+        # workers resolve MERIDIAN_BACKEND (`execution/base_subprocess.py`
+        # pins `MERIDIAN_BACKEND = "jax"`). This is what makes
         # `fixtures.*.current_backend` below describe the actual measurement
         # instead of Meridian's own library default (JAX, as of Meridian
         # 2.0). `None` means no override was supplied -- e.g. an older
