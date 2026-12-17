@@ -615,3 +615,23 @@ def test_the_funnel_breakdown_refuses_a_revenue_objective_before_it_computes_any
     assert refused.value.error_code == "objective_not_available"
     fake_primary.incremental_outcome.assert_not_called()
     fake_direct.incremental_outcome.assert_not_called()
+
+
+def test_get_roi_over_time_and_cpik_over_time_delegate_to_summary_engine():
+    mmm = _build_synthetic_model(has_revenue=True)
+    mmm.model_spec = SimpleNamespace(changepoints={"search": ["2024-01-08"]})
+    facade = AnalyzerFacade(mmm)
+    _attach_fake_summary_analyzer(facade)
+
+    roi_rows = facade.get_roi_over_time(AnalysisFilters())
+    cpik_rows = facade.get_cpik_over_time(AnalysisFilters())
+
+    assert len(roi_rows) == 8
+    assert {r["channel"] for r in roi_rows} == {"search"}
+    assert {r["interval"] for r in roi_rows} == {0, 1}
+    assert all("roi" in r for r in roi_rows)
+
+    assert len(cpik_rows) == 8
+    assert {r["channel"] for r in cpik_rows} == {"search"}
+    assert {r["interval"] for r in cpik_rows} == {0, 1}
+    assert all("cpik" in r for r in cpik_rows)

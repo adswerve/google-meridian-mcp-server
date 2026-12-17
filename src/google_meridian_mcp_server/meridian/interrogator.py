@@ -111,6 +111,17 @@ class MeridianInterrogator:
     def has_rf_channels(self) -> bool:
         return self._ensure_metadata().has_rf_channels()
 
+    def has_changepoints(self) -> bool:
+        return self._ensure_metadata().has_changepoints()
+
+    def get_changepoints(self) -> dict[str, list[str]]:
+        return self._ensure_metadata().get_changepoints()
+
+    def get_changepoint_intervals(
+        self,
+    ) -> dict[str, list[tuple[int, str, str, list[int]]]]:
+        return self._ensure_metadata().get_changepoint_intervals()
+
     # What this interrogator is asked for, which only words a refused objective.
     objective_purpose: Literal["analysis", "optimization"] = "analysis"
 

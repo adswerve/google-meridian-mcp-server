@@ -222,6 +222,7 @@ async def test_get_model_overview_decorates_revenue_kpi_only_rf_and_full_funnel(
         "geos": ["us", "ca"],
         "use_kpi_togglable": True,
         "scenarios": ["fixed_budget", "target_roas", "target_mroas"],
+        "has_changepoints": False,
     }
     assert opts["get_reach_frequency"] == {}
     assert "get_funnel_breakdown" not in opts
@@ -269,6 +270,79 @@ async def test_get_model_overview_decorates_revenue_kpi_only_rf_and_full_funnel(
         "channels": ["A", "B", "C", "M1"],
         "mediators": ["M1"],
     }
+
+
+async def test_decorate_overview_gates_over_time_summary_types():
+    base = {
+        "available_training_datasets": ["kpi", "media", "media_spend"],
+        "media_channels": ["TV", "Search"],
+        "rf_channels": [],
+        "geo_names": ["us"],
+    }
+
+    # 1. No changepoints + revenue
+    raw_no_cp = {**base, "has_revenue_per_kpi": True, "has_changepoints": False}
+    out_no_cp = await AnalysisService(
+        runner=FakeRunner(result_factory=lambda *_: dict(raw_no_cp)),
+        result_cache=None,
+    ).get_model_overview("m1")
+    opts_no_cp = out_no_cp["available_tool_options"]
+    assert "roi_over_time" not in opts_no_cp["get_channel_summary"]["output_type"]
+    assert "cpik_over_time" not in opts_no_cp["get_channel_summary"]["output_type"]
+    assert opts_no_cp["run_optimization"]["has_changepoints"] is False
+    assert "changepoint_channels" not in opts_no_cp["run_optimization"]
+    assert "changepoint_effects" not in opts_no_cp["run_optimization"]
+
+    # 2. Changepoints + revenue
+    raw_cp_rev = {
+        **base,
+        "has_revenue_per_kpi": True,
+        "has_changepoints": True,
+        "changepoints": {
+            "TV": {
+                "dates": ["2024-01-22"],
+                "intervals": [
+                    {
+                        "interval": 0,
+                        "start_date": "2024-01-01",
+                        "end_date": "2024-01-15",
+                    },
+                    {
+                        "interval": 1,
+                        "start_date": "2024-01-22",
+                        "end_date": "2024-02-05",
+                    },
+                ],
+            }
+        },
+    }
+    out_cp_rev = await AnalysisService(
+        runner=FakeRunner(result_factory=lambda *_: dict(raw_cp_rev)),
+        result_cache=None,
+    ).get_model_overview("m2")
+    opts_cp_rev = out_cp_rev["available_tool_options"]
+    assert "roi_over_time" in opts_cp_rev["get_channel_summary"]["output_type"]
+    assert "cpik_over_time" in opts_cp_rev["get_channel_summary"]["output_type"]
+    assert opts_cp_rev["run_optimization"]["has_changepoints"] is True
+    assert opts_cp_rev["run_optimization"]["changepoint_channels"] == ["TV"]
+    assert opts_cp_rev["run_optimization"]["changepoint_effects"] == [
+        "latest",
+        "history",
+        "interval",
+        "intervals",
+    ]
+
+    # 3. Changepoints + KPI-only (has_revenue_per_kpi=False)
+    raw_cp_kpi = {**raw_cp_rev, "has_revenue_per_kpi": False}
+    out_cp_kpi = await AnalysisService(
+        runner=FakeRunner(result_factory=lambda *_: dict(raw_cp_kpi)),
+        result_cache=None,
+    ).get_model_overview("m3")
+    opts_cp_kpi = out_cp_kpi["available_tool_options"]
+    assert "cpik_over_time" in opts_cp_kpi["get_channel_summary"]["output_type"]
+    assert "roi_over_time" not in opts_cp_kpi["get_channel_summary"]["output_type"]
+    assert opts_cp_kpi["run_optimization"]["has_changepoints"] is True
+    assert opts_cp_kpi["run_optimization"]["changepoint_channels"] == ["TV"]
 
 
 # --- No-spawn validation guards ---------------------------------------------

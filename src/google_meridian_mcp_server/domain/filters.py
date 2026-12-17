@@ -31,6 +31,8 @@ ChannelSummaryType = Literal[
     "cpik",
     "marginal_roi",
     "marginal_cpik",
+    "roi_over_time",
+    "cpik_over_time",
 ]
 
 ContributionType = Literal["contribution_metrics", "contribution_metrics_by_time"]
@@ -64,9 +66,11 @@ CHANNEL_SUMMARY_TYPE_ORDER = (
     "cpik",
     "marginal_roi",
     "marginal_cpik",
+    "roi_over_time",
+    "cpik_over_time",
 )
 CHANNEL_SUMMARY_TYPES = frozenset(CHANNEL_SUMMARY_TYPE_ORDER)
-REVENUE_ONLY_CHANNEL_SUMMARY_TYPES = frozenset({"roi", "marginal_roi"})
+REVENUE_ONLY_CHANNEL_SUMMARY_TYPES = frozenset({"roi", "marginal_roi", "roi_over_time"})
 
 CONTRIBUTION_TYPE_ORDER = ("contribution_metrics", "contribution_metrics_by_time")
 CONTRIBUTION_TYPES = frozenset(CONTRIBUTION_TYPE_ORDER)

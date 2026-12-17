@@ -31,9 +31,11 @@ numbers correctly — uncertainty included.
    computed from the model's real capabilities. Treat it as ground truth; never
    call a tool or metric it does not list.
 
-The overview also gives you the three facts that drive every downstream choice:
+The overview also gives you the four facts that drive every downstream choice:
 whether the model is **national or geo**, whether it **can measure revenue**,
-and whether it is **full-funnel** (`funnel: "full_funnel"`). See
+whether it is **full-funnel** (`funnel: "full_funnel"`), and whether it has
+**time-varying media effects** (`has_changepoints: true`, with each changepoint
+channel's shift dates and intervals in `changepoints`). See
 `references/taxonomy.md` for how each fact changes what is valid.
 
 ## Cardinal rules
@@ -81,7 +83,10 @@ and whether it is **full-funnel** (`funnel: "full_funnel"`). See
   `start_date`/`end_date` set to the model's own period dates, e.g. the first and
   last week of each quarter), or weekly spend (`get_channel_data`) next to weekly
   incremental outcome (`get_contribution`, by-time view), shown as two series and
-  not divided.
+  not divided. On models with changepoints (`has_changepoints: true`),
+  `get_channel_summary` also offers `roi_over_time` / `cpik_over_time` — one
+  estimate per modeled changepoint interval (before/after each shift date), still
+  not a weekly series.
 - **Reach & frequency is RF-only.** `get_reach_frequency` applies only to models
   with reach/frequency channels; otherwise it is absent from
   `available_tool_options` and returns `metric_not_supported`.
@@ -120,6 +125,9 @@ and whether it is **full-funnel** (`funnel: "full_funnel"`). See
   models (KPI converted to revenue, so they behave as revenue-capable).
 - **Funnel:** single model, or full-funnel (a KPI model plus brand-mediator
   models; see `references/full-funnel.md`).
+- **Time-varying effects:** static effects across the training window, or
+  changepoints (`has_changepoints: true`, discrete before/after effect shifts on
+  specific channels; mutually exclusive with full-funnel).
 
 Revenue-capability decides which metrics are legal; `outcome_mode` in results
 reports `revenue` vs `kpi`. Full validity matrix and how to read it off

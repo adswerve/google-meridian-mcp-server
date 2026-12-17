@@ -580,14 +580,14 @@ def test_fallback_to_stock_budget_optimizer_when_unsupported_or_changepoint_effe
 
     monkeypatch.setattr(optimizer_mod.BudgetOptimizer, "optimize", fake_optimize)
 
-    # 1. _changepoint_effect forces stock BudgetOptimizer even when fast path is supported
+    # 1. changepoint_effect forces stock BudgetOptimizer even when fast path is supported
     assert loaded.counterfactuals.supports_fast_path() is True
     out_cp = engine.run(
-        {"fixed_budget": True, "_changepoint_effect": "last"},
+        {"fixed_budget": True, "changepoint_effect": "last"},
         enrich_curves=False,
     )
     assert len(captured_kwargs) == 1
-    assert captured_kwargs[0]["_changepoint_effect"] == "last"
+    assert captured_kwargs[0]["changepoint_effect"] == "last"
     assert out_cp.optimization_grid is sentinel
     assert out_cp.response_curves is None
 
@@ -608,6 +608,49 @@ def test_fallback_to_stock_budget_optimizer_when_unsupported_or_changepoint_effe
     assert isinstance(out_unsup, OptimizationRunOutput)
     assert out_unsup.optimization_grid is sentinel
     assert out_unsup.response_curves is fake_rc
+
+
+def test_optimization_engine_falls_back_on_changepoint_effect_kwarg_or_changepoint_model(
+    synthetic_mmm: model_mod.Meridian, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from meridian.analysis import changepoint_effects
+
+    loaded = LoadedModel("cp-fallback-model", synthetic_mmm)
+    engine = loaded.optimization_engine
+    captured_kwargs: list[dict[str, Any]] = []
+    sentinel = object()
+
+    class _FakeResults:
+        nonoptimized_data = xr.Dataset()
+        optimized_data = xr.Dataset()
+        optimization_grid = sentinel
+        new_data = None
+
+        def get_response_curves(self) -> xr.Dataset | None:
+            return None
+
+    def fake_optimize(self: Any, **kwargs: Any) -> _FakeResults:
+        captured_kwargs.append(kwargs)
+        return _FakeResults()
+
+    monkeypatch.setattr(optimizer_mod.BudgetOptimizer, "optimize", fake_optimize)
+    assert loaded.counterfactuals.supports_fast_path() is True
+
+    # 1. Explicit changepoint_effect=Latest() routes to stock BudgetOptimizer
+    out_kw = engine.run(
+        {"fixed_budget": True, "changepoint_effect": changepoint_effects.Latest()},
+        enrich_curves=False,
+    )
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["changepoint_effect"] == changepoint_effects.Latest()
+    assert out_kw.optimization_grid is sentinel
+
+    # 2. metadata.has_changepoints() == True routes to stock BudgetOptimizer even without kwarg
+    monkeypatch.setattr(loaded.metadata, "has_changepoints", lambda: True)
+    out_model = engine.run({"fixed_budget": True}, enrich_curves=False)
+    assert len(captured_kwargs) == 2
+    assert "changepoint_effect" not in captured_kwargs[1]
+    assert out_model.optimization_grid is sentinel
 
 
 def test_optimizer_facade_delegates_to_engine_but_preserves_monkeypatch_hook(

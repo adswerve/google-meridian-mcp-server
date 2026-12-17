@@ -149,6 +149,12 @@ class AnalyzerFacade(MeridianInterrogator):
     def get_marginal_cpik(self, filters: AnalysisFilters) -> list[dict]:
         return dataset_to_records(self._ensure_summaries().marginal_cpik_df(filters))
 
+    def get_roi_over_time(self, filters: AnalysisFilters) -> list[dict]:
+        return dataset_to_records(self._ensure_summaries().roi_over_time_df(filters))
+
+    def get_cpik_over_time(self, filters: AnalysisFilters) -> list[dict]:
+        return dataset_to_records(self._ensure_summaries().cpik_over_time_df(filters))
+
     # -- Contribution methods ---------------------------------------------------
 
     def get_contribution_metrics(self, filters: AnalysisFilters) -> list[dict]:

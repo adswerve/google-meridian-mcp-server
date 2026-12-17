@@ -62,6 +62,15 @@ EXPECTED_APPLICABILITY = {
         "use_kpi",
         "channels",
     },
+    ("get_channel_summary", "roi_over_time"): {
+        "geos",
+        "channels",
+        "use_kpi",
+    },
+    ("get_channel_summary", "cpik_over_time"): {
+        "geos",
+        "channels",
+    },
     ("get_contribution", "contribution_metrics"): {
         "start_date",
         "end_date",
@@ -159,9 +168,9 @@ PROBE_PARSED = {
 
 
 def test_table_completeness_complement_and_reason_quality():
-    """All 19 entries, ALL_FILTER_FIELDS, IGNORED_REASONS complement, and SCOPE_NOTE."""
+    """All 21 entries, ALL_FILTER_FIELDS, IGNORED_REASONS complement, and SCOPE_NOTE."""
     assert set(ap.FILTER_APPLICABILITY) == set(EXPECTED_APPLICABILITY)
-    assert len(ap.FILTER_APPLICABILITY) == 19
+    assert len(ap.FILTER_APPLICABILITY) == 21
     assert set(ap.ALL_FILTER_FIELDS) == set(AnalysisFilters.model_fields)
 
     for key, expected in EXPECTED_APPLICABILITY.items():
@@ -355,3 +364,48 @@ def test_insert_note_key_placement_scope_and_immutability():
     assert (
         roi_out == roi and "scope" not in roi_out and "ignored_filters" not in roi_out
     )
+
+
+def test_roi_over_time_and_cpik_over_time_applicability():
+    filters = AnalysisFilters(
+        start_date=date(2024, 1, 1),
+        end_date=date(2024, 6, 1),
+        geos=["G1"],
+        channels=["TV"],
+        aggregate_times=False,
+        include_non_paid=True,
+        use_kpi=True,
+    )
+
+    eff_roi, ignored_roi = ap.narrow(filters, ("get_channel_summary", "roi_over_time"))
+    assert eff_roi.geos == ["G1"]
+    assert eff_roi.channels == ["TV"]
+    assert eff_roi.use_kpi is True
+    assert eff_roi.start_date is None
+    assert eff_roi.end_date is None
+    assert eff_roi.aggregate_times is True
+    assert eff_roi.include_non_paid is None
+    assert set(ignored_roi) == {
+        "start_date",
+        "end_date",
+        "aggregate_times",
+        "include_non_paid",
+    }
+
+    eff_cpik, ignored_cpik = ap.narrow(
+        filters, ("get_channel_summary", "cpik_over_time")
+    )
+    assert eff_cpik.geos == ["G1"]
+    assert eff_cpik.channels == ["TV"]
+    assert eff_cpik.use_kpi is None
+    assert eff_cpik.start_date is None
+    assert eff_cpik.end_date is None
+    assert eff_cpik.aggregate_times is True
+    assert eff_cpik.include_non_paid is None
+    assert set(ignored_cpik) == {
+        "start_date",
+        "end_date",
+        "aggregate_times",
+        "include_non_paid",
+        "use_kpi",
+    }

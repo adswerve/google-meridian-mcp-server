@@ -74,10 +74,10 @@ Pick the first option that fully solves the task:
 
 ## Environment, Engine & Model Format
 
-- **Stack:** Python `>=3.13,<3.14`; `google-meridian[schema,geox]>=2.2.2,<2.3`;
+- **Stack:** Python `>=3.13,<3.14`; `google-meridian[schema,geox]>=2.3.0,<2.4`;
   `fastmcp>=4,<5`; `ruff` `target-version = "py313"`; BSD-3-Clause license.
 - **`uv.lock`** is tracked for dev and CI only — all three Dockerfiles run `pip install "."`.
-- **`<2.3` cap:** the vendored full-funnel analyzer uses Meridian private internals; widen only
+- **`<2.4` cap:** the vendored full-funnel analyzer uses Meridian private internals; widen only
   after re-vendoring and re-running the full-funnel gates.
 - **Engine (JAX + float64 everywhere):** `MERIDIAN_BACKEND = "jax"` is a module constant in
   `execution/base_subprocess.py` (no per-tier engine setting). `child_env` applies thread

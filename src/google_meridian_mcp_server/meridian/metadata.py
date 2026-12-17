@@ -43,6 +43,10 @@ class ModelMetadataInspector:
         self._all_channels: list[str] | None = None
         self._mediator_channels: dict[str, list[str]] = {}
         self._available_training_datasets: list[str] | None = None
+        self._changepoints: dict[str, list[str]] | None = None
+        self._changepoint_intervals: (
+            dict[str, list[tuple[int, str, str, list[int]]]] | None
+        ) = None
         self._overview: dict[str, Any] | None = None
         self._size_features: dict[str, int] | None = None
 
@@ -100,6 +104,93 @@ class ModelMetadataInspector:
 
     def has_rf_channels(self) -> bool:
         return len(self.get_data_inputs()["rf_media"]) > 0
+
+    def get_changepoints(self) -> dict[str, list[str]]:
+        if self._changepoints is None:
+            model_spec = getattr(self._mmm, "model_spec", None)
+            if model_spec is None:
+                model_spec = getattr(
+                    getattr(self._mmm, "model_context", None), "model_spec", None
+                )
+            raw = getattr(model_spec, "changepoints", None)
+            if not isinstance(raw, Mapping) or not raw:
+                self._changepoints = {}
+            else:
+                normalized: dict[str, list[str]] = {}
+                for channel, raw_dates in raw.items():
+                    if not raw_dates:
+                        continue
+                    parsed = sorted(
+                        {self._parse_single_date(value) for value in raw_dates}
+                    )
+                    if parsed:
+                        normalized[str(channel)] = [d.isoformat() for d in parsed]
+                if not normalized:
+                    self._changepoints = {}
+                else:
+                    paid_order = self.paid_channels()
+                    paid_set = set(paid_order)
+                    ordered_channels = [
+                        ch for ch in paid_order if ch in normalized
+                    ] + sorted(ch for ch in normalized if ch not in paid_set)
+                    self._changepoints = {ch: normalized[ch] for ch in ordered_channels}
+        return {ch: list(dates) for ch, dates in self._changepoints.items()}
+
+    def has_changepoints(self) -> bool:
+        return bool(self.get_changepoints())
+
+    def get_changepoint_intervals(
+        self,
+    ) -> dict[str, list[tuple[int, str, str, list[int]]]]:
+        if self._changepoint_intervals is None:
+            changepoints = self.get_changepoints()
+            if not changepoints:
+                self._changepoint_intervals = {}
+            else:
+                time_dates = self.get_time_dates()
+                intervals: dict[str, list[tuple[int, str, str, list[int]]]] = {}
+                for channel, cp_strs in changepoints.items():
+                    cp_dates = [date.fromisoformat(s) for s in cp_strs]
+                    n_cps = len(cp_dates)
+                    channel_intervals: list[tuple[int, str, str, list[int]]] = []
+                    for k in range(n_cps + 1):
+                        if k == 0:
+                            indices = [
+                                idx
+                                for idx, d_t in enumerate(time_dates)
+                                if d_t < cp_dates[0]
+                            ]
+                        elif k == n_cps:
+                            indices = [
+                                idx
+                                for idx, d_t in enumerate(time_dates)
+                                if d_t >= cp_dates[-1]
+                            ]
+                        else:
+                            indices = [
+                                idx
+                                for idx, d_t in enumerate(time_dates)
+                                if cp_dates[k - 1] <= d_t < cp_dates[k]
+                            ]
+                        if not indices:
+                            continue
+                        channel_intervals.append(
+                            (
+                                k,
+                                time_dates[indices[0]].isoformat(),
+                                time_dates[indices[-1]].isoformat(),
+                                indices,
+                            )
+                        )
+                    intervals[channel] = channel_intervals
+                self._changepoint_intervals = intervals
+        return {
+            ch: [
+                (idx, start, end, list(t_idxs))
+                for idx, start, end, t_idxs in channel_intervals
+            ]
+            for ch, channel_intervals in self._changepoint_intervals.items()
+        }
 
     def resolve_use_kpi(
         self,
@@ -271,7 +362,27 @@ class ModelMetadataInspector:
                 "available_training_datasets": self.get_available_training_datasets(),
                 "metric_views": metric_views,
                 "has_revenue_per_kpi": has_revenue,
+                "has_changepoints": self.has_changepoints(),
             }
+            if overview["has_changepoints"]:
+                changepoints = self.get_changepoints()
+                intervals = self.get_changepoint_intervals()
+                overview["changepoints"] = {
+                    ch: {
+                        "dates": changepoints[ch],
+                        "intervals": [
+                            {
+                                "interval": interval_idx,
+                                "start_date": start_date,
+                                "end_date": end_date,
+                            }
+                            for interval_idx, start_date, end_date, _ in intervals.get(
+                                ch, []
+                            )
+                        ],
+                    }
+                    for ch in changepoints
+                }
             overview["funnel"] = "full_funnel" if self.is_full_funnel else "single"
             if self.is_full_funnel:
                 labels = self.rest_labels
@@ -319,19 +430,23 @@ class ModelMetadataInspector:
             raw = [raw]
         return [self._to_python(value) for value in raw]
 
+    @staticmethod
+    def _parse_single_date(value: Any) -> date:
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        if isinstance(value, (pd.Timestamp, np.datetime64)):
+            return pd.Timestamp(value).date()
+        text = str(value)
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return pd.Timestamp(text).date()
+
     def _parse_dates(self, attr: str) -> tuple[date, ...]:
         raw = self._raw_coord_values(attr)
-        parsed: list[date] = []
-        for value in raw:
-            if isinstance(value, date) and not isinstance(value, datetime):
-                parsed.append(value)
-                continue
-            text = str(value)
-            try:
-                parsed.append(date.fromisoformat(text[:10]))
-            except ValueError:
-                parsed.append(pd.Timestamp(text).date())
-        return tuple(parsed)
+        return tuple(self._parse_single_date(value) for value in raw)
 
     def _numeric_values(self, values: Any) -> list[int | float]:
         numeric = []

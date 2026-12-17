@@ -66,6 +66,21 @@ building than the signal's total), not negative demand. Shown as "`<name>`
 signal's full effect (its raw series, or the brand signal's own units) on top of
 the paid channels.
 
+**Changepoint / time-varying media effect** — A discrete before/after step change
+in a channel's effectiveness at a known shift date (e.g. a major creative
+overhaul, landing-page redesign, or platform change), rather than a smooth
+week-by-week curve. Configured per channel; models with changepoints report
+`has_changepoints: true` in `get_model_overview` and are mutually exclusive with
+full-funnel models.
+
+**Changepoint interval** — One contiguous period between a channel's modeled shift
+dates (before the first shift, between consecutive shifts, or from the last shift
+through the end of training). Each shift date starts a new interval.
+`roi_over_time` and `cpik_over_time` return one estimate per interval (with
+credible intervals), and optimization can target the most recent interval
+(`latest`, the default), the full historical sequence (`history`, historical runs
+only), or a specific earlier interval (`interval` / `intervals`).
+
 **Credible interval (`ci_lo`/`ci_hi`)** — Meridian is Bayesian, so every estimate
 is a distribution, not a single number. The credible interval is the plausible
 range for the true value; a wide interval means high uncertainty. Always report
@@ -117,9 +132,10 @@ assumed), `budget_source` — how that budget was arrived at (`explicit`: the us
 gave a number; `derived_from_reference`: carried forward from the `reference`
 window's spend, scaled to the horizon; `determined_by_target`: implied by a
 `target_roas`/`target_mroas` scenario rather than a fixed number) —
-`reference_mode` (which reference window was used), and `excluded_channels`
-(which channels were paused). This is the authoritative record of what a future
-plan assumed — read the actual assumed values from it rather than reconstructing
+`reference_mode` (which reference window was used), `excluded_channels` (which
+channels were paused), and `changepoint_effect` (which performance regime was
+assumed, or `null` when the default most-recent regime applied). This is the
+authoritative record of what a future plan assumed — read the actual assumed values from it rather than reconstructing
 the reference window or implied budget by hand, but state them to the user in
 plain terms, not as raw enum values (per the "speak the marketer's language"
 rule). Future runs only. Full field reference: `budget-optimization.md`.

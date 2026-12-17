@@ -1,9 +1,10 @@
 # Model taxonomy
 
-Three independent facts describe every Meridian model on this server: two axes
-(geographic scope and revenue capability) and whether it is **full-funnel** (see
-`full-funnel.md`). Read them off
-`get_model_overview` before choosing tools or metrics.
+Four facts describe every Meridian model on this server: two independent axes
+(geographic scope and revenue capability) plus two structural features — whether
+it is **full-funnel** (see `full-funnel.md`) and whether it has **time-varying
+media effects** (`has_changepoints: true`, mutually exclusive with full-funnel).
+Read them off `get_model_overview` before choosing tools or metrics.
 
 ## Axis 1 — geographic scope
 
@@ -31,6 +32,8 @@ KPI-only models can only express cost per incremental KPI.
 | --- | --- | --- | --- |
 | `roi`, `marginal_roi` | valid | valid | `metric_not_supported` |
 | `cpik`, `marginal_cpik` | valid | valid | valid |
+| `roi_over_time` | changepoints only | changepoints only | `metric_not_supported` |
+| `cpik_over_time` | changepoints only | changepoints only | changepoints only |
 | `get_reach_frequency` | RF channels only | RF channels only | RF channels only |
 | `get_funnel_breakdown` | full-funnel models only | full-funnel models only | full-funnel models only |
 | every other analysis tool | valid | valid | valid |
@@ -39,6 +42,10 @@ KPI-only models can only express cost per incremental KPI.
   `metric_not_supported`.
 - `cpik`/`marginal_cpik` are defined for every model — always a safe efficiency
   metric to fall back on.
+- `roi_over_time` requires **both** changepoints (`has_changepoints: true`) and
+  revenue capability; `cpik_over_time` requires changepoints and works on any
+  outcome type. Calling either on a static model raises `metric_not_supported`.
+  Changepoints and full-funnel models are mutually exclusive.
 - `get_reach_frequency` is gated on model *structure* (must have reach/frequency
   channels), independent of the revenue axis; on a non-RF model it is not offered
   and raises `metric_not_supported`.
@@ -49,9 +56,13 @@ KPI-only models can only express cost per incremental KPI.
 it already reflects both axes:
 
 - It **omits** `roi`/`marginal_roi` for no-revenue models.
+- It **lists** `roi_over_time` only when `has_changepoints` is true and the model
+  is revenue-capable, and `cpik_over_time` only when `has_changepoints` is true.
 - It **lists** `get_reach_frequency` only when the model has RF channels.
 - It **lists** `get_funnel_breakdown` only on full-funnel models.
-- It enumerates the legal channels and geos to use when optimizing.
+- Under `run_optimization`, it enumerates the legal channels and geos and reports
+  `has_changepoints` (plus `changepoint_channels` and `changepoint_effects` when
+  changepoints are present).
 
 Rule: if a tool or metric is not in `available_tool_options`, do not call it. The
 overview is authoritative over any assumption from this document.

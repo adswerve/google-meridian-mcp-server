@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from google_meridian_mcp_server.domain.optimization import (
+    ChangepointEffectConfig,
     OptimizationConfig,
     to_optimize_kwargs,
 )
@@ -160,13 +161,74 @@ class OptimizerFacade(MeridianInterrogator):
         means = np.asarray(scored, dtype=float).mean(axis=(0, 1))
         return {ch: float(means[i]) for i, ch in enumerate(self.channel_order())}
 
+    def validate_changepoint_effect(self, config) -> None:
+        """Validate changepoint_effect dates and channel keys against the model."""
+        effect = getattr(config, "changepoint_effect", None)
+        if effect is None or effect.mode in ("latest", "history"):
+            return
+        time_dates = self.get_time_dates()
+        if not time_dates:
+            raise ValueError("model has no training time dates")
+        first_date, last_date = time_dates[0], time_dates[-1]
+        if effect.mode == "interval":
+            if not (first_date <= effect.date <= last_date):
+                raise ValueError(
+                    f"changepoint_effect date {effect.date.isoformat()} is outside "
+                    f"model training range "
+                    f"[{first_date.isoformat()}, {last_date.isoformat()}]"
+                )
+            return
+        if effect.mode == "intervals":
+            valid_channels = set(self.channel_order())
+            unknown = sorted(ch for ch in effect.dates if ch not in valid_channels)
+            if unknown:
+                raise ValueError(
+                    f"changepoint_effect.dates has unknown channel(s): {unknown}. "
+                    f"Valid channels: {self.channel_order()}"
+                )
+            for ch, d in sorted(effect.dates.items()):
+                if not (first_date <= d <= last_date):
+                    raise ValueError(
+                        f"changepoint_effect.dates[{ch!r}] date {d.isoformat()} is "
+                        f"outside model training range "
+                        f"[{first_date.isoformat()}, {last_date.isoformat()}]"
+                    )
+
+    @staticmethod
+    def _to_meridian_changepoint_effect(
+        effect: ChangepointEffectConfig | None,
+    ) -> Any:
+        if effect is None:
+            return None
+        from meridian.analysis import changepoint_effects
+
+        if effect.mode == "latest":
+            return changepoint_effects.Latest()
+        if effect.mode == "history":
+            return changepoint_effects.History()
+        if effect.mode == "interval":
+            return changepoint_effects.Interval(date=effect.date)
+        if effect.mode == "intervals":
+            return {
+                ch: changepoint_effects.Interval(date=d)
+                for ch, d in effect.dates.items()
+            }
+        raise ValueError(f"unsupported changepoint_effect mode: {effect.mode!r}")
+
     def run(self, config: OptimizationConfig) -> dict[str, Any]:
         return self._run(config, self._historical_kwargs)
 
     def _historical_kwargs(self, config, opt, use_kpi) -> dict[str, Any]:
-        return to_optimize_kwargs(
+        self.validate_changepoint_effect(config)
+        kwargs = to_optimize_kwargs(
             config, channel_order=self.channel_order(), use_kpi=use_kpi
         )
+        cp_effect = self._to_meridian_changepoint_effect(
+            getattr(config, "changepoint_effect", None)
+        )
+        if cp_effect is not None:
+            kwargs["changepoint_effect"] = cp_effect
+        return kwargs
 
     def run_future(self, config) -> dict[str, Any]:
         return self._run(config, self._future_kwargs, enrich_curves=False)
@@ -183,6 +245,7 @@ class OptimizerFacade(MeridianInterrogator):
         """
         from google_meridian_mcp_server.meridian import future_data as fd
 
+        self.validate_changepoint_effect(config)
         f = config.future
         times = self.get_time_values()
         cadence = fd.infer_cadence_days(times)
@@ -244,6 +307,7 @@ class OptimizerFacade(MeridianInterrogator):
     def _future_kwargs(self, config, opt, use_kpi) -> dict[str, Any]:
         from google_meridian_mcp_server.meridian import future_data as fd
 
+        self.validate_changepoint_effect(config)
         f = config.future
         times = self.get_time_values()
         cadence = fd.infer_cadence_days(times)
@@ -335,6 +399,11 @@ class OptimizerFacade(MeridianInterrogator):
         kwargs = to_optimize_kwargs(
             config, channel_order=self.channel_order(), use_kpi=use_kpi
         )
+        cp_effect = self._to_meridian_changepoint_effect(
+            getattr(config, "changepoint_effect", None)
+        )
+        if cp_effect is not None:
+            kwargs["changepoint_effect"] = cp_effect
         kwargs.update(
             new_data=new_data,
             start_date=time_labels[0],
@@ -355,6 +424,7 @@ class OptimizerFacade(MeridianInterrogator):
                 spend_constraint_lower=lower,
                 spend_constraint_upper=upper,
             )
+        cp_config = getattr(config, "changepoint_effect", None)
         kwargs["_assumptions"] = {
             "budget": budget if fixed_budget else None,
             "budget_source": (
@@ -368,6 +438,9 @@ class OptimizerFacade(MeridianInterrogator):
             ),
             "reference_mode": f.reference.mode,
             "excluded_channels": list(f.excluded_channels or []),
+            "changepoint_effect": (
+                cp_config.model_dump(mode="json") if cp_config is not None else None
+            ),
         }
         if self.is_full_funnel:
             kwargs["_assumptions"]["full_funnel"] = {

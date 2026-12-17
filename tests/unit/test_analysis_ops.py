@@ -48,6 +48,36 @@ class FakeSummaries:
         assert isinstance(filters, AnalysisFilters)
         return pd.DataFrame([{"channel": "baseline", "mean": 1.0}])
 
+    def roi_over_time_df(self, filters):
+        assert isinstance(filters, AnalysisFilters)
+        return pd.DataFrame(
+            [
+                {
+                    "channel": "tv",
+                    "interval": 0,
+                    "start_date": "2024-01-01",
+                    "end_date": "2024-06-30",
+                    "metric": "mean",
+                    "roi": 2.0,
+                }
+            ]
+        )
+
+    def cpik_over_time_df(self, filters):
+        assert isinstance(filters, AnalysisFilters)
+        return pd.DataFrame(
+            [
+                {
+                    "channel": "tv",
+                    "interval": 0,
+                    "start_date": "2024-01-01",
+                    "end_date": "2024-06-30",
+                    "metric": "mean",
+                    "cpik": 0.5,
+                }
+            ]
+        )
+
 
 class FakeDynamics:
     def reach_frequency(self, filters):
@@ -64,6 +94,9 @@ class FakeMetadata:
 
     def has_rf_channels(self):
         return self._overrides.get("has_rf_channels", True)
+
+    def has_changepoints(self):
+        return self._overrides.get("has_changepoints", False)
 
     def geo_names(self):
         return self._overrides.get("geo_names", ["US-CA", "US-NY"])
@@ -166,6 +199,8 @@ class _GenericDispatchCatalog:
         ("get_channel_summary", "cpik", "summaries", "cpik_df"),
         ("get_channel_summary", "marginal_roi", "summaries", "marginal_roi_df"),
         ("get_channel_summary", "marginal_cpik", "summaries", "marginal_cpik_df"),
+        ("get_channel_summary", "roi_over_time", "summaries", "roi_over_time_df"),
+        ("get_channel_summary", "cpik_over_time", "summaries", "cpik_over_time_df"),
         (
             "get_contribution",
             "contribution_metrics",
@@ -195,7 +230,12 @@ def test_dispatch_ops_route_to_expected_engine_method(
     summaries = _RecordingEngine()
     dynamics = _RecordingEngine(returns_records={"alpha_summary"})
     curves = _RecordingEngine()
-    loaded = FakeLoadedModel(summaries=summaries, dynamics=dynamics, curves=curves)
+    loaded = FakeLoadedModel(
+        summaries=summaries,
+        dynamics=dynamics,
+        curves=curves,
+        has_changepoints=True,
+    )
 
     out = AnalysisDispatcher(_GenericDispatchCatalog(loaded)).dispatch(
         operation,
@@ -270,6 +310,36 @@ def test_channel_summary_non_revenue_type_bypasses_guard():
         {"output_type": "baseline_summary_metrics", "filters": {}},
     )
     assert out["output_type"] == "baseline_summary_metrics"
+
+
+@pytest.mark.parametrize("output_type", ["roi_over_time", "cpik_over_time"])
+def test_get_channel_summary_over_time_rejects_model_without_changepoints(
+    output_type: str,
+):
+    catalog = FakeCatalog(has_changepoints=False, has_revenue_per_kpi=True)
+    with pytest.raises(MetricNotSupportedError, match="changepoints"):
+        AnalysisDispatcher(catalog).dispatch(
+            "get_channel_summary",
+            "m1",
+            {"output_type": output_type, "filters": {}},
+        )
+
+
+def test_get_channel_summary_roi_over_time_rejects_kpi_only_model():
+    catalog = FakeCatalog(has_changepoints=True, has_revenue_per_kpi=False)
+    with pytest.raises(MetricNotSupportedError):
+        AnalysisDispatcher(catalog).dispatch(
+            "get_channel_summary",
+            "m1",
+            {"output_type": "roi_over_time", "filters": {}},
+        )
+    out = AnalysisDispatcher(catalog).dispatch(
+        "get_channel_summary",
+        "m1",
+        {"output_type": "cpik_over_time", "filters": {}},
+    )
+    assert out["output_type"] == "cpik_over_time"
+    assert out["row_count"] == 1
 
 
 def test_reach_frequency_guard_raises_when_no_rf_channels():
@@ -471,6 +541,16 @@ class FakeOptimizerFacade:
     def get_time_values(self):
         return ["2024-01-01", "2024-01-08"]
 
+    def get_time_dates(self):
+        from datetime import date
+
+        return (date(2024, 1, 1), date(2024, 1, 8))
+
+    def validate_changepoint_effect(self, config):
+        from google_meridian_mcp_server.meridian.optimizer_facade import OptimizerFacade
+
+        return OptimizerFacade.validate_changepoint_effect(self, config)
+
     def validate_future(self, config):
         if not self._valid:
             raise ValueError("future config invalid")
@@ -519,6 +599,36 @@ def test_preflight_optimization_reports_validation_error_for_invalid_future_conf
     assert out["validation_error"] is not None
     assert out["validation_error"]["error_code"] == "invalid_optimization_config"
     assert out["channel_order"] == ["tv", "search"]
+
+
+@pytest.mark.parametrize("kind", ["historical", "future"])
+@pytest.mark.parametrize(
+    "changepoint_effect",
+    [
+        {"mode": "interval", "date": "2023-12-31"},
+        {"mode": "interval", "date": "2024-01-09"},
+        {"mode": "intervals", "dates": {"unknown_ch": "2024-01-01"}},
+        {"mode": "intervals", "dates": {"tv": "2024-01-09"}},
+    ],
+)
+def test_preflight_rejects_out_of_range_changepoint_date_and_unknown_channel(
+    kind, changepoint_effect
+):
+    catalog = FakeOptimizerCatalog(FakeOptimizerFacade())
+    config = {
+        "scenario": {"type": "fixed_budget"},
+        "changepoint_effect": changepoint_effect,
+    }
+    if kind == "future":
+        config["kind"] = "future"
+        config["future"] = {"start_date": "2099-01-01", "horizon": 4}
+    out = AnalysisDispatcher(catalog).dispatch(
+        "preflight_optimization",
+        "m1",
+        {"config": config},
+    )
+    assert out["validation_error"] is not None
+    assert out["validation_error"]["error_code"] == "invalid_optimization_config"
 
 
 def test_invalid_output_type_raises_invalid_output_type_not_keyerror():

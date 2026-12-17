@@ -15,7 +15,7 @@ import json
 import urllib.request
 from pathlib import Path
 
-DEFAULT_COMMIT = "675da46db5a0fc526e339ca90eddbd9ba18aa74d"
+DEFAULT_COMMIT = "c4f66cd0cd"
 NOTEBOOK_URL = "https://raw.githubusercontent.com/google/meridian/{commit}/demo/Meridian_Full_Funnel.ipynb"
 OUT = Path("src/google_meridian_mcp_server/meridian/full_funnel/analyzer.py")
 MARKER = "# --- BEGIN VERBATIM GOOGLE CODE ---\n"

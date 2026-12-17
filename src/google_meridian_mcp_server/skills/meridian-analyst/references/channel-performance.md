@@ -25,6 +25,7 @@ result.
 | The question is about… | Tool | Read this from the result |
 | --- | --- | --- |
 | Rank/compare channels by ROI, CPIK, or marginal efficiency | `get_channel_summary` | one metric per channel; pick the `output_type` that matches the metric asked |
+| Before/after ROI or efficiency shifts (changepoint models) | `get_channel_summary` | `roi_over_time` (revenue-capable) or `cpik_over_time` (any outcome): one estimate per modeled changepoint interval |
 | How much outcome each channel drove (share / over time) | `get_contribution` | per-channel incremental contribution, total or by time |
 | Base vs. incremental — what media caused vs. what would happen anyway | `get_contribution` | one call returns both: each channel's incremental contribution plus a `baseline` row for everything else (on a full-funnel model, also a brand-equity row — `full-funnel.md`) |
 | Brand-building / indirect effects (full-funnel models) | `get_funnel_breakdown` | direct vs indirect per channel; mediator lift in native units |
@@ -51,6 +52,21 @@ specifically about contribution *share* or its trend over time. To explain *why*
 channel ranks where it does, pair this with the response curve.
 ROI, marginal ROI, CPIK and marginal CPIK come as one figure per time window, not a weekly
 series; follow the "one figure per time window" rule in `SKILL.md`.
+
+**`get_channel_summary` (`roi_over_time` / `cpik_over_time`) — before/after shifts
+on changepoint models.** Available only when `get_model_overview` reports
+`has_changepoints: true` (`roi_over_time` also requires revenue capability;
+`cpik_over_time` works on any outcome type). Returns one estimate per modeled
+changepoint interval (`interval`, `start_date`, `end_date`) — still not a weekly
+series — and **only for channels that have changepoints** (static paid channels
+are omitted even if requested in `channels`). It always spans the **full training
+timeline**: `geos` and `channels` are honored (and `use_kpi` on `roi_over_time`),
+while `start_date`, `end_date`, `aggregate_times`, and `include_non_paid` are
+ignored and listed in `ignored_filters` (as is `use_kpi` on `cpik_over_time`,
+which is always KPI-denominated). Always report credible intervals
+(`ci_lo`/`ci_hi`) alongside the mean; if consecutive intervals' credible intervals
+overlap heavily, caution that the apparent shift is uncertain rather than calling
+it a proven before/after change.
 
 **`get_contribution` — base vs. incremental in one call.** Contribution is the
 **incremental** outcome each channel drove — the lift media caused, at its

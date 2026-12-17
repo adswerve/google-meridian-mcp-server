@@ -6,7 +6,7 @@ import dataclasses
 import warnings
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -1067,6 +1067,120 @@ class PosteriorSummaryEngine:
                 marginal_cpik.loc[{"metric": "ci_hi"}] = upper_bound
         da = self._filter_channels(marginal_cpik, filters.channels)
         return self._dataarray_to_dataframe(da, var_name="marginal_cpik")
+
+    def _interval_metric_df(
+        self,
+        filters: AnalysisFilters,
+        *,
+        metric_kind: Literal["roi", "cpik"],
+        confidence_level: float = 0.9,
+    ) -> pd.DataFrame:
+        if self._has_non_3d_spend():
+            raise ValueError(
+                "roi_over_time/cpik_over_time requires 3-D (geo, time, channel) spend arrays"
+            )
+        geo_idx, _, _, _, _ = self._resolve_slice(filters)
+        paid_channels = self._metadata.paid_channels()
+        paid_set = set(paid_channels)
+        if filters.channels:
+            unknown = [ch for ch in filters.channels if ch not in paid_set]
+            if unknown:
+                raise ValueError(
+                    f"Unknown or non-paid channel(s): {unknown}. "
+                    f"Available paid channels: {paid_channels}"
+                )
+
+        use_kpi = (
+            self._metadata.resolve_use_kpi(filters) if metric_kind == "roi" else True
+        )
+        intervals_by_channel = self._metadata.get_changepoint_intervals()
+        wanted = set(filters.channels) if filters.channels else None
+        selected_channels = [
+            ch
+            for ch in intervals_by_channel
+            if ch in paid_set and (wanted is None or ch in wanted)
+        ]
+        columns = [
+            "channel",
+            "interval",
+            "start_date",
+            "end_date",
+            "metric",
+            metric_kind,
+        ]
+        if not selected_channels:
+            return pd.DataFrame(columns=columns)
+
+        n_paid = len(paid_channels)
+        if metric_kind == "roi":
+            inc = self._get_inc_all(self._get_cube(use_kpi))[..., :n_paid]
+        else:
+            inc = self._get_inc_kpi_paid(self._get_cube(True))
+        spend = self._get_spend_grid()
+
+        if geo_idx is not None:
+            inc = np.take(inc, geo_idx, axis=2)
+            spend = np.take(spend, geo_idx, axis=0)
+        inc_geo = inc.sum(axis=2)
+        spend_geo = spend.sum(axis=0)
+
+        paid_index = {ch: i for i, ch in enumerate(paid_channels)}
+        rows: list[dict[str, Any]] = []
+        for ch in selected_channels:
+            ci = paid_index[ch]
+            for interval_idx, start_date, end_date, t_indices in intervals_by_channel[
+                ch
+            ]:
+                interval_inc = inc_geo[:, :, t_indices, ci].sum(axis=2)
+                interval_spend = float(spend_geo[t_indices, ci].sum())
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    draws = (
+                        interval_inc / interval_spend
+                        if metric_kind == "roi"
+                        else interval_spend / interval_inc
+                    )
+                    stat_vals = _stats(
+                        draws,
+                        confidence_level=confidence_level,
+                        include_median=True,
+                    )
+                for metric_name, val in zip(_METRICS, stat_vals, strict=True):
+                    rows.append(
+                        {
+                            "channel": ch,
+                            "interval": int(interval_idx),
+                            "start_date": start_date,
+                            "end_date": end_date,
+                            "metric": metric_name,
+                            metric_kind: float(val),
+                        }
+                    )
+
+        if not rows:
+            return pd.DataFrame(columns=columns)
+        return pd.DataFrame(rows, columns=columns)
+
+    def roi_over_time_df(
+        self,
+        filters: AnalysisFilters,
+        *,
+        confidence_level: float = 0.9,
+    ) -> pd.DataFrame:
+        """Posterior ROI per changepoint interval for channels with changepoints."""
+        return self._interval_metric_df(
+            filters, metric_kind="roi", confidence_level=confidence_level
+        )
+
+    def cpik_over_time_df(
+        self,
+        filters: AnalysisFilters,
+        *,
+        confidence_level: float = 0.9,
+    ) -> pd.DataFrame:
+        """Posterior CPIK per changepoint interval for channels with changepoints."""
+        return self._interval_metric_df(
+            filters, metric_kind="cpik", confidence_level=confidence_level
+        )
 
     def contribution_metrics(
         self,

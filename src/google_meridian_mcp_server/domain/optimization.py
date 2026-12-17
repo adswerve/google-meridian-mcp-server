@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 from datetime import date
@@ -119,6 +120,47 @@ Reference = Annotated[
 ]
 
 
+class LatestChangepointEffect(BaseModel):
+    mode: Literal["latest"] = "latest"
+
+
+class HistoryChangepointEffect(BaseModel):
+    mode: Literal["history"] = "history"
+
+
+class IntervalChangepointEffect(BaseModel):
+    mode: Literal["interval"]
+    date: datetime.date = Field(
+        description="ISO-8601 date within the model's training window identifying "
+        "which changepoint interval's effect to use.",
+    )
+
+
+class PerChannelChangepointEffect(BaseModel):
+    mode: Literal["intervals"]
+    dates: dict[str, date] = Field(
+        min_length=1,
+        description="Per-channel ISO-8601 training dates selecting each channel's "
+        "changepoint interval effect. Omitted channels default to latest.",
+    )
+
+
+ChangepointEffectConfig = Annotated[
+    LatestChangepointEffect
+    | HistoryChangepointEffect
+    | IntervalChangepointEffect
+    | PerChannelChangepointEffect,
+    Field(discriminator="mode"),
+]
+
+FutureChangepointEffectConfig = Annotated[
+    LatestChangepointEffect
+    | IntervalChangepointEffect
+    | PerChannelChangepointEffect,
+    Field(discriminator="mode"),
+]
+
+
 class BaseOptimizationConfig(BaseModel):
     scenario: Scenario
     constraint: Constraint = Field(default_factory=lambda: GlobalConstraint(pct=0.3))
@@ -150,6 +192,13 @@ class OptimizationConfig(BaseOptimizationConfig):
         default=None,
         description="Inclusive end date (ISO-8601, e.g. '2023-12-31') of the "
         "window to optimize over. Omit to use the model's full date range.",
+    )
+    changepoint_effect: ChangepointEffectConfig | None = Field(
+        default=None,
+        description="For models with time-varying media effects (changepoints), "
+        "which interval's effectiveness to optimize under: {mode:'latest'} (default), "
+        "{mode:'history'} (historical-only), {mode:'interval', date:'YYYY-MM-DD'}, "
+        "or {mode:'intervals', dates:{channel:'YYYY-MM-DD'}}. Omit for latest.",
     )
 
 
@@ -222,6 +271,13 @@ class FutureBlock(BaseModel):
 class FutureOptimizationConfig(BaseOptimizationConfig):
     kind: Literal["future"] = "future"
     future: FutureBlock
+    changepoint_effect: FutureChangepointEffectConfig | None = Field(
+        default=None,
+        description="For models with time-varying media effects (changepoints), "
+        "which interval's effectiveness to optimize under: {mode:'latest'} (default), "
+        "{mode:'interval', date:'YYYY-MM-DD'}, or {mode:'intervals', dates:{channel:'YYYY-MM-DD'}}. "
+        "'history' is not allowed for future optimization. Omit for latest.",
+    )
 
 
 def _config_kind(v) -> str:
@@ -322,6 +378,9 @@ def config_fingerprint(
     payload = config.model_dump(mode="json")
     if payload.get("selected_geos"):
         payload["selected_geos"] = sorted(payload["selected_geos"])
+    cp = payload.get("changepoint_effect")
+    if cp is None or cp == {"mode": "latest"}:
+        payload.pop("changepoint_effect", None)
     fields = {
         "model_id": model_id,
         "config": payload,

@@ -41,7 +41,7 @@ class TestAnalysisToolContracts:
             RESPONSE_DYNAMICS_TYPE_ORDER,
         )
 
-        assert len(CHANNEL_SUMMARY_TYPE_ORDER) == 6
+        assert len(CHANNEL_SUMMARY_TYPE_ORDER) == 8
         assert len(CONTRIBUTION_TYPE_ORDER) == 2
         assert len(RESPONSE_DYNAMICS_TYPE_ORDER) == 2
         assert len(RESPONSE_CURVE_TYPE_ORDER) == 2
@@ -54,8 +54,10 @@ class TestAnalysisToolContracts:
             "cpik",
             "marginal_roi",
             "marginal_cpik",
+            "roi_over_time",
+            "cpik_over_time",
         }
-        assert len(valid) == 6
+        assert len(valid) == 8
 
     def test_contribution_valid_output_types(self):
         valid = {"contribution_metrics", "contribution_metrics_by_time"}
@@ -130,7 +132,7 @@ class TestAnalysisToolContracts:
         # Surface-size canary, not arithmetic: bump this deliberately when a
         # tool or output type is added or removed, alongside its
         # FILTER_APPLICABILITY / IGNORED_REASONS entries.
-        assert len(expected) == 19
+        assert len(expected) == 21
 
     # test_spend_scenario_summary_contract (the "get_spend_scenario returns
     # exactly the 15 documented summary keys" contract) moved to

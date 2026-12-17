@@ -69,6 +69,8 @@ class AnalysisDispatcher:
         "cpik": "cpik_df",
         "marginal_roi": "marginal_roi_df",
         "marginal_cpik": "marginal_cpik_df",
+        "roi_over_time": "roi_over_time_df",
+        "cpik_over_time": "cpik_over_time_df",
     }
 
     _RESPONSE_CURVE_METHODS: ClassVar[dict[str, str]] = {
@@ -140,6 +142,15 @@ class AnalysisDispatcher:
                 model_id,
                 output_type,
                 "model has no revenue_per_kpi; ROI metrics require revenue",
+            )
+        if (
+            output_type in {"roi_over_time", "cpik_over_time"}
+            and not loaded.metadata.has_changepoints()
+        ):
+            raise MetricNotSupportedError(
+                model_id,
+                output_type,
+                "model has no changepoints; time-varying ROI/CPIK requires ModelSpec.changepoints",
             )
         try:
             df = getattr(loaded.summaries, method_name)(filters)
@@ -422,10 +433,12 @@ class AnalysisDispatcher:
                 # revenue objective the model cannot give is refused here, ahead of
                 # the fingerprint, the reuse lookup and the queue.
                 use_kpi = optimizer.resolve_use_kpi(config)
+                optimizer.validate_changepoint_effect(config)
                 optimizer.validate_future(config)  # pure guards, no optimize()
             else:
                 config = OptimizationConfig.model_validate(config_dict)
                 use_kpi = optimizer.resolve_use_kpi(config)
+                optimizer.validate_changepoint_effect(config)
                 to_optimize_kwargs(
                     config,
                     channel_order=optimizer.channel_order(),

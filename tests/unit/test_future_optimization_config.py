@@ -194,3 +194,31 @@ def test_planned_allocation_description_states_the_zero_spend_cases():
     text = FutureBlock.model_fields["planned_allocation"].description
     assert "a left-out channel with no spend there gets 0" in text
     assert "every channel left out had no spend in the reference window" in text
+
+
+def test_future_config_fingerprint_canonicalizes_changepoint_latest():
+    cfg_omitted = FutureOptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "future": {"start_date": "2026-02-02", "horizon": 3},
+        }
+    )
+    cfg_latest = FutureOptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "future": {"start_date": "2026-02-02", "horizon": 3},
+            "changepoint_effect": {"mode": "latest"},
+        }
+    )
+    cfg_interval = FutureOptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "future": {"start_date": "2026-02-02", "horizon": 3},
+            "changepoint_effect": {"mode": "interval", "date": "2026-01-12"},
+        }
+    )
+    fp_omitted = config_fingerprint("m", cfg_omitted, meridian_version="2.3.0")
+    fp_latest = config_fingerprint("m", cfg_latest, meridian_version="2.3.0")
+    fp_interval = config_fingerprint("m", cfg_interval, meridian_version="2.3.0")
+    assert fp_omitted == fp_latest
+    assert fp_interval != fp_latest

@@ -175,11 +175,41 @@ class AnalysisService:
         overview = dict(raw_overview)
 
         has_revenue = overview.get("has_revenue_per_kpi", False)
+        has_changepoints = bool(overview.get("has_changepoints", False))
         channel_summary_types = [
             output_type
             for output_type in CHANNEL_SUMMARY_TYPE_ORDER
-            if has_revenue or output_type not in REVENUE_ONLY_CHANNEL_SUMMARY_TYPES
+            if (has_revenue or output_type not in REVENUE_ONLY_CHANNEL_SUMMARY_TYPES)
+            and (
+                has_changepoints
+                or output_type not in {"roi_over_time", "cpik_over_time"}
+            )
         ]
+        if has_changepoints:
+            if has_revenue and "roi_over_time" not in channel_summary_types:
+                channel_summary_types.append("roi_over_time")
+            if "cpik_over_time" not in channel_summary_types:
+                channel_summary_types.append("cpik_over_time")
+
+        run_optimization_options: dict[str, Any] = {
+            "channels": overview.get("media_channels", [])
+            + overview.get("rf_channels", []),
+            "geos": overview.get("geo_names", []),
+            "use_kpi_togglable": overview.get("has_revenue_per_kpi", False),
+            "scenarios": ["fixed_budget", "target_roas", "target_mroas"],
+            "has_changepoints": has_changepoints,
+        }
+        if has_changepoints:
+            run_optimization_options["changepoint_channels"] = list(
+                (overview.get("changepoints") or {}).keys()
+            )
+            run_optimization_options["changepoint_effects"] = [
+                "latest",
+                "history",
+                "interval",
+                "intervals",
+            ]
+
         overview["available_tool_options"] = {
             "get_training_data": {
                 "dataset": overview["available_training_datasets"],
@@ -202,13 +232,7 @@ class AnalysisService:
                 "channel": overview.get("media_channels", [])
                 + overview.get("rf_channels", []),
             },
-            "run_optimization": {
-                "channels": overview.get("media_channels", [])
-                + overview.get("rf_channels", []),
-                "geos": overview.get("geo_names", []),
-                "use_kpi_togglable": overview.get("has_revenue_per_kpi", False),
-                "scenarios": ["fixed_budget", "target_roas", "target_mroas"],
-            },
+            "run_optimization": run_optimization_options,
         }
         if overview.get("rf_channels"):
             overview["available_tool_options"]["get_reach_frequency"] = {}

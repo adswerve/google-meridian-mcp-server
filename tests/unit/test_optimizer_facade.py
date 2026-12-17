@@ -763,7 +763,149 @@ def test_future_assumptions_carry_full_funnel_only_on_full_funnel_models():
         "budget_source",
         "reference_mode",
         "excluded_channels",
+        "changepoint_effect",
     }
+    assert assumptions["changepoint_effect"] is None
+
+
+def test_optimizer_facade_passes_meridian_changepoint_effect_and_echoes_future_assumption():
+    from datetime import date
+
+    from meridian.analysis import changepoint_effects
+
+    facade = _future_facade({})
+    facade.get_time_dates = lambda: (
+        date(2026, 1, 5),
+        date(2026, 1, 12),
+        date(2026, 1, 19),
+        date(2026, 1, 26),
+    )
+
+    # Historical: omitted -> kwarg not passed
+    hist_none = OptimizationConfig.model_validate(
+        {"scenario": {"type": "fixed_budget"}}
+    )
+    kw_none = facade._historical_kwargs(hist_none, MagicMock(), False)
+    assert "changepoint_effect" not in kw_none
+
+    # Historical: latest, history, interval, intervals
+    hist_latest = OptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "changepoint_effect": {"mode": "latest"},
+        }
+    )
+    assert facade._historical_kwargs(hist_latest, MagicMock(), False)[
+        "changepoint_effect"
+    ] == changepoint_effects.Latest()
+
+    hist_history = OptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "changepoint_effect": {"mode": "history"},
+        }
+    )
+    assert facade._historical_kwargs(hist_history, MagicMock(), False)[
+        "changepoint_effect"
+    ] == changepoint_effects.History()
+
+    hist_interval = OptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "changepoint_effect": {"mode": "interval", "date": "2026-01-12"},
+        }
+    )
+    assert facade._historical_kwargs(hist_interval, MagicMock(), False)[
+        "changepoint_effect"
+    ] == changepoint_effects.Interval(date=date(2026, 1, 12))
+
+    hist_intervals = OptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "changepoint_effect": {
+                "mode": "intervals",
+                "dates": {"A": "2026-01-05", "B": "2026-01-26"},
+            },
+        }
+    )
+    assert facade._historical_kwargs(hist_intervals, MagicMock(), False)[
+        "changepoint_effect"
+    ] == {
+        "A": changepoint_effects.Interval(date=date(2026, 1, 5)),
+        "B": changepoint_effects.Interval(date=date(2026, 1, 26)),
+    }
+
+    # Future: omitted -> kwarg absent, assumption is None
+    fut_none = _future_config()
+    fkw_none = facade._future_kwargs(fut_none, MagicMock(), False)
+    assert "changepoint_effect" not in fkw_none
+    assert fkw_none["_assumptions"]["changepoint_effect"] is None
+
+    # Future: interval -> kwarg passed, assumption echoes submitted dict
+    fut_interval = FutureOptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "future": {"start_date": "2026-02-02", "horizon": 3},
+            "changepoint_effect": {"mode": "interval", "date": "2026-01-12"},
+        }
+    )
+    fkw_interval = facade._future_kwargs(fut_interval, MagicMock(), False)
+    assert fkw_interval["changepoint_effect"] == changepoint_effects.Interval(
+        date=date(2026, 1, 12)
+    )
+    assert fkw_interval["_assumptions"]["changepoint_effect"] == {
+        "mode": "interval",
+        "date": "2026-01-12",
+    }
+
+    # Direct validation guards on _historical_kwargs, _future_kwargs, validate_future
+    bad_date_hist = OptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "changepoint_effect": {"mode": "interval", "date": "2025-12-29"},
+        }
+    )
+    with pytest.raises(ValueError, match="outside model training range"):
+        facade._historical_kwargs(bad_date_hist, MagicMock(), False)
+
+    bad_ch_hist = OptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "changepoint_effect": {
+                "mode": "intervals",
+                "dates": {"UnknownCh": "2026-01-12"},
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="unknown channel"):
+        facade._historical_kwargs(bad_ch_hist, MagicMock(), False)
+
+    bad_date_fut = FutureOptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "future": {"start_date": "2026-02-02", "horizon": 3},
+            "changepoint_effect": {"mode": "interval", "date": "2026-02-02"},
+        }
+    )
+    with pytest.raises(ValueError, match="outside model training range"):
+        facade._future_kwargs(bad_date_fut, MagicMock(), False)
+    with pytest.raises(ValueError, match="outside model training range"):
+        facade.validate_future(bad_date_fut)
+
+    bad_ch_fut = FutureOptimizationConfig.model_validate(
+        {
+            "scenario": {"type": "fixed_budget"},
+            "future": {"start_date": "2026-02-02", "horizon": 3},
+            "changepoint_effect": {
+                "mode": "intervals",
+                "dates": {"UnknownCh": "2026-01-12"},
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="unknown channel"):
+        facade._future_kwargs(bad_ch_fut, MagicMock(), False)
+    with pytest.raises(ValueError, match="unknown channel"):
+        facade.validate_future(bad_ch_fut)
 
 
 def test_full_funnel_sizing_multiplier_is_applied_only_to_full_funnel():
