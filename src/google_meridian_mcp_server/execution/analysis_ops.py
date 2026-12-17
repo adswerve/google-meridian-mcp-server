@@ -433,10 +433,12 @@ class AnalysisDispatcher:
                 # revenue objective the model cannot give is refused here, ahead of
                 # the fingerprint, the reuse lookup and the queue.
                 use_kpi = optimizer.resolve_use_kpi(config)
+                optimizer.validate_changepoint_effect(config)
                 optimizer.validate_future(config)  # pure guards, no optimize()
             else:
                 config = OptimizationConfig.model_validate(config_dict)
                 use_kpi = optimizer.resolve_use_kpi(config)
+                optimizer.validate_changepoint_effect(config)
                 to_optimize_kwargs(
                     config,
                     channel_order=optimizer.channel_order(),

@@ -541,6 +541,16 @@ class FakeOptimizerFacade:
     def get_time_values(self):
         return ["2024-01-01", "2024-01-08"]
 
+    def get_time_dates(self):
+        from datetime import date
+
+        return (date(2024, 1, 1), date(2024, 1, 8))
+
+    def validate_changepoint_effect(self, config):
+        from google_meridian_mcp_server.meridian.optimizer_facade import OptimizerFacade
+
+        return OptimizerFacade.validate_changepoint_effect(self, config)
+
     def validate_future(self, config):
         if not self._valid:
             raise ValueError("future config invalid")
@@ -589,6 +599,36 @@ def test_preflight_optimization_reports_validation_error_for_invalid_future_conf
     assert out["validation_error"] is not None
     assert out["validation_error"]["error_code"] == "invalid_optimization_config"
     assert out["channel_order"] == ["tv", "search"]
+
+
+@pytest.mark.parametrize("kind", ["historical", "future"])
+@pytest.mark.parametrize(
+    "changepoint_effect",
+    [
+        {"mode": "interval", "date": "2023-12-31"},
+        {"mode": "interval", "date": "2024-01-09"},
+        {"mode": "intervals", "dates": {"unknown_ch": "2024-01-01"}},
+        {"mode": "intervals", "dates": {"tv": "2024-01-09"}},
+    ],
+)
+def test_preflight_rejects_out_of_range_changepoint_date_and_unknown_channel(
+    kind, changepoint_effect
+):
+    catalog = FakeOptimizerCatalog(FakeOptimizerFacade())
+    config = {
+        "scenario": {"type": "fixed_budget"},
+        "changepoint_effect": changepoint_effect,
+    }
+    if kind == "future":
+        config["kind"] = "future"
+        config["future"] = {"start_date": "2099-01-01", "horizon": 4}
+    out = AnalysisDispatcher(catalog).dispatch(
+        "preflight_optimization",
+        "m1",
+        {"config": config},
+    )
+    assert out["validation_error"] is not None
+    assert out["validation_error"]["error_code"] == "invalid_optimization_config"
 
 
 def test_invalid_output_type_raises_invalid_output_type_not_keyerror():

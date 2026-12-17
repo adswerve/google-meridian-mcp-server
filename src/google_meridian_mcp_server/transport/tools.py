@@ -489,7 +489,9 @@ def register_tools(mcp: FastMCP) -> None:
                     "{type:'fixed_budget', budget?} | {type:'target_roas', target_value} | "
                     "{type:'target_mroas', target_value}. constraint is "
                     "{mode:'global', pct} or {mode:'per_channel', bounds:{channel:{lower_pct,upper_pct}}}. "
-                    "Optional start_date/end_date, selected_geos, use_kpi. "
+                    "Optional start_date/end_date, selected_geos, use_kpi, and "
+                    "changepoint_effect (default 'latest'; 'history' historical-only; "
+                    "'interval' or 'intervals' for specific training dates). "
                     "Valid channels/geos: get_model_overview.available_tool_options.run_optimization."
                 )
             ),
@@ -566,6 +568,8 @@ def register_tools(mcp: FastMCP) -> None:
                     "excluded_channels also exempts a channel from the reference-window "
                     "cost-basis requirement, so a dark channel can be excluded instead of "
                     "forcing a different reference window. "
+                    "Optional changepoint_effect (default 'latest'; 'interval' or "
+                    "'intervals' for specific training dates; 'history' is historical-only). "
                     "Valid channels/geos: get_model_overview.available_tool_options.run_optimization."
                 )
             ),
@@ -636,7 +640,7 @@ def register_tools(mcp: FastMCP) -> None:
         ],
         ctx: Context,
     ) -> dict[str, Any]:
-        """Fetch the full structured result of a completed optimization: optimized-vs-current spend per channel, expected outcome lift, and per-channel efficiency (ROI/ROAS for revenue models, CPIK otherwise). Raises optimization_not_ready until get_optimization_status reports 'completed'. Answers 'what is the recommended budget allocation?'. Future-optimization results also carry an `assumptions` echo (budget, budget_source, reference_mode, excluded_channels, cost_multipliers, revenue_per_kpi_multiplier, planned_allocation_submitted -- the raw dict as submitted, before normalization) so an auto-derived budget is never silent and a submitted future input is never dropped. A field not submitted is echoed as null, never omitted. On a full-funnel model the result also carries `assumptions.full_funnel` (the mediators and how they were predicted) and its channel rows include incremental_outcome_direct / incremental_outcome_indirect split columns."""
+        """Fetch the full structured result of a completed optimization: optimized-vs-current spend per channel, expected outcome lift, and per-channel efficiency (ROI/ROAS for revenue models, CPIK otherwise). Raises optimization_not_ready until get_optimization_status reports 'completed'. Answers 'what is the recommended budget allocation?'. Future-optimization results also carry an `assumptions` echo (budget, budget_source, reference_mode, excluded_channels, changepoint_effect, cost_multipliers, revenue_per_kpi_multiplier, planned_allocation_submitted -- the raw dict as submitted, before normalization) so an auto-derived budget is never silent and a submitted future input is never dropped. A field not submitted is echoed as null, never omitted. On a full-funnel model the result also carries `assumptions.full_funnel` (the mediators and how they were predicted) and its channel rows include incremental_outcome_direct / incremental_outcome_indirect split columns."""
         # F6: registry read is synchronous (GCS on that backend); offload.
         service = _optimization_service(ctx)
         return await asyncio.to_thread(service.get_result, run_id)
