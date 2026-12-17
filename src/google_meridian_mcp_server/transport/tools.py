@@ -208,7 +208,7 @@ def register_tools(mcp: FastMCP) -> None:
         output_type: Annotated[
             ChannelSummaryType,
             Field(
-                description="Which summary metric to compute. 'paid_summary_metrics': spend, impressions, and KPI lift per channel. 'baseline_summary_metrics': intercept and control contributions. 'roi': return on investment per channel. 'cpik': cost per incremental KPI unit. 'marginal_roi': incremental ROI at current spend. 'marginal_cpik': incremental cost per KPI at current spend.",
+                description="Which summary metric to compute. 'paid_summary_metrics': spend, impressions, and KPI lift per channel. 'baseline_summary_metrics': intercept and control contributions. 'roi': return on investment per channel. 'cpik': cost per incremental KPI unit. 'marginal_roi': incremental ROI at current spend. 'marginal_cpik': incremental cost per KPI at current spend. 'roi_over_time': ROI per changepoint interval for channels with time-varying effects (requires changepoints and revenue). 'cpik_over_time': CPIK per changepoint interval for channels with time-varying effects (requires changepoints).",
             ),
         ],
         ctx: Context,

@@ -145,6 +145,7 @@ def _build_synthetic_mmm(
     frequency: np.ndarray | None = None,
     organic_media_arr: np.ndarray | None = None,
     is_national: bool = False,
+    changepoints: dict[str, list[str]] | None = None,
 ) -> SimpleNamespace:
     rng = np.random.default_rng(42)
     g_n = len(geos)
@@ -323,6 +324,7 @@ def _build_synthetic_mmm(
     return SimpleNamespace(
         is_national=is_national,
         input_data=input_data,
+        model_spec=SimpleNamespace(changepoints=changepoints),
         model_context=object(),
         inference_data=SimpleNamespace(posterior=posterior),
         expand_selected_time_dims=_expand_selected_time_dims,
@@ -1124,3 +1126,202 @@ def test_full_funnel_split_and_decomposition_strip_distribution_coord() -> None:
         "share_of_channel_total",
     ]
     assert set(breakdown_df["component"]) == {"direct", "indirect", "brand_equity_rest"}
+
+
+def test_roi_over_time_df_exact_interval_math_and_ordering() -> None:
+    geos = ["geo_0", "geo_1"]
+    paid_channels = ["TV", "Search"]
+    g_n, t_n = len(geos), len(TIMES)
+    inc_all, expected, baseline, delta_mroi = _make_draws(
+        seed=31, g_n=g_n, t_n=t_n, m_paid=2, m_non_paid=1
+    )
+    rpk = np.linspace(1.5, 3.5, g_n * t_n).reshape(g_n, t_n)
+    media_spend = np.linspace(100.0, 220.0, g_n * t_n * 2).reshape(g_n, t_n, 2)
+    mmm = _build_synthetic_mmm(
+        geos=geos,
+        paid_media=paid_channels,
+        revenue_per_kpi=rpk,
+        kpi_type="non_revenue",
+        media_spend=media_spend,
+        changepoints={"TV": [TIMES[3]]},
+    )
+    analyzer = _RecordingAnalyzer(
+        inc_all_kpi=inc_all,
+        expected_kpi=expected,
+        baseline_kpi=baseline,
+        delta_mroi_kpi=delta_mroi,
+        revenue_per_kpi=rpk,
+    )
+    engine = _make_engine(mmm, analyzer)
+
+    cl = 0.9
+    df = engine.roi_over_time_df(AnalysisFilters(), confidence_level=cl)
+    assert list(df.columns) == [
+        "channel",
+        "interval",
+        "start_date",
+        "end_date",
+        "metric",
+        "roi",
+    ]
+    assert set(df["channel"]) == {"TV"}
+    assert "Search" not in df["channel"].tolist()
+    assert df["interval"].tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
+    assert df["metric"].tolist() == ["mean", "median", "ci_lo", "ci_hi"] * 2
+
+    inc_rev = inc_all * rpk[None, None, :, :, None]
+    for interval_idx, t_slice, start_d, end_d in [
+        (0, [0, 1, 2], TIMES[0], TIMES[2]),
+        (1, [3, 4, 5], TIMES[3], TIMES[5]),
+    ]:
+        sub = df[df["interval"] == interval_idx]
+        assert set(sub["start_date"]) == {start_d}
+        assert set(sub["end_date"]) == {end_d}
+        by_met = sub.set_index("metric")["roi"]
+        draws = inc_rev[:, :, :, t_slice, 0].sum(axis=(2, 3)) / float(
+            media_spend[:, t_slice, 0].sum()
+        )
+        assert float(by_met["mean"]) == pytest.approx(float(np.mean(draws)))
+        assert float(by_met["median"]) == pytest.approx(float(np.median(draws)))
+        assert float(by_met["ci_lo"]) == pytest.approx(
+            float(np.quantile(draws, (1.0 - cl) / 2.0))
+        )
+        assert float(by_met["ci_hi"]) == pytest.approx(
+            float(np.quantile(draws, (1.0 + cl) / 2.0))
+        )
+
+    # Geo filtering slices only geo_0.
+    geo0_df = engine.roi_over_time_df(
+        AnalysisFilters(geos=["geo_0"]), confidence_level=cl
+    )
+    geo0_int0 = geo0_df[(geo0_df["interval"] == 0) & (geo0_df["metric"] == "mean")][
+        "roi"
+    ].iloc[0]
+    draws_g0 = inc_rev[:, :, 0, [0, 1, 2], 0].sum(axis=2) / float(
+        media_spend[0, [0, 1, 2], 0].sum()
+    )
+    assert float(geo0_int0) == pytest.approx(float(np.mean(draws_g0)))
+    assert float(geo0_int0) != pytest.approx(
+        float(df[(df["interval"] == 0) & (df["metric"] == "mean")]["roi"].iloc[0])
+    )
+
+
+def test_cpik_over_time_df_exact_math_and_zero_spend_interval() -> None:
+    geos = ["geo_0", "geo_1"]
+    paid_channels = ["TV", "Search"]
+    g_n, t_n = len(geos), len(TIMES)
+    inc_all, expected, baseline, delta_mroi = _make_draws(
+        seed=37, g_n=g_n, t_n=t_n, m_paid=2, m_non_paid=1
+    )
+    rpk = np.linspace(2.0, 10.0, g_n * t_n).reshape(g_n, t_n)
+    media_spend = np.full((g_n, t_n, 2), 120.0)
+    media_spend[:, :3, 0] = 0.0  # Zero spend in interval 0 for TV.
+    mmm = _build_synthetic_mmm(
+        geos=geos,
+        paid_media=paid_channels,
+        revenue_per_kpi=rpk,
+        kpi_type="non_revenue",
+        media_spend=media_spend,
+        changepoints={"TV": [TIMES[3]]},
+    )
+    analyzer = _RecordingAnalyzer(
+        inc_all_kpi=inc_all,
+        expected_kpi=expected,
+        baseline_kpi=baseline,
+        delta_mroi_kpi=delta_mroi,
+        revenue_per_kpi=rpk,
+    )
+    engine = _make_engine(mmm, analyzer)
+
+    cl = 0.9
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        roi_df = engine.roi_over_time_df(AnalysisFilters(), confidence_level=cl)
+        cpik_df = engine.cpik_over_time_df(AnalysisFilters(), confidence_level=cl)
+
+    assert caught == []
+    assert list(cpik_df.columns) == [
+        "channel",
+        "interval",
+        "start_date",
+        "end_date",
+        "metric",
+        "cpik",
+    ]
+
+    # Interval 0 has zero spend -> roi_over_time produces non-finite values serialized to None.
+    roi_int0 = roi_df[roi_df["interval"] == 0]["roi"]
+    assert all(not math.isfinite(float(v)) for v in roi_int0)
+    roi_payload = TableResultBuilder.from_dataframe(roi_df, model_id="m1")
+    int_col = roi_payload["columns"].index("interval")
+    roi_col = roi_payload["columns"].index("roi")
+    int0_rows = [r for r in roi_payload["rows"] if r[int_col] == 0]
+    assert len(int0_rows) == 4
+    assert all(r[roi_col] is None for r in int0_rows)
+
+    # Interval 1 CPIK matches interval_spend / interval_inc_kpi quantiles (KPI, not revenue).
+    sub = cpik_df[cpik_df["interval"] == 1].set_index("metric")["cpik"]
+    spend_int1 = float(media_spend[:, [3, 4, 5], 0].sum())
+    inc_kpi_int1 = inc_all[:, :, :, [3, 4, 5], 0].sum(axis=(2, 3))
+    cpik_draws = spend_int1 / inc_kpi_int1
+    assert float(sub["mean"]) == pytest.approx(float(np.mean(cpik_draws)))
+    assert float(sub["median"]) == pytest.approx(float(np.median(cpik_draws)))
+    assert float(sub["ci_lo"]) == pytest.approx(
+        float(np.quantile(cpik_draws, (1.0 - cl) / 2.0))
+    )
+    assert float(sub["ci_hi"]) == pytest.approx(
+        float(np.quantile(cpik_draws, (1.0 + cl) / 2.0))
+    )
+
+
+def test_over_time_channel_filter_static_vs_unknown() -> None:
+    geos = ["geo_0", "geo_1"]
+    paid_channels = ["TV", "Search"]
+    g_n, t_n = len(geos), len(TIMES)
+    inc_all, expected, baseline, delta_mroi = _make_draws(
+        seed=41, g_n=g_n, t_n=t_n, m_paid=2, m_non_paid=1
+    )
+    rpk = np.ones((g_n, t_n))
+    mmm = _build_synthetic_mmm(
+        geos=geos,
+        paid_media=paid_channels,
+        revenue_per_kpi=rpk,
+        kpi_type="non_revenue",
+        changepoints={"TV": [TIMES[3]]},
+    )
+    analyzer = _RecordingAnalyzer(
+        inc_all_kpi=inc_all,
+        expected_kpi=expected,
+        baseline_kpi=baseline,
+        delta_mroi_kpi=delta_mroi,
+        revenue_per_kpi=rpk,
+    )
+    engine = _make_engine(mmm, analyzer)
+
+    static_roi = engine.roi_over_time_df(AnalysisFilters(channels=["Search"]))
+    assert static_roi.empty
+    assert list(static_roi.columns) == [
+        "channel",
+        "interval",
+        "start_date",
+        "end_date",
+        "metric",
+        "roi",
+    ]
+
+    static_cpik = engine.cpik_over_time_df(AnalysisFilters(channels=["Search"]))
+    assert static_cpik.empty
+    assert list(static_cpik.columns) == [
+        "channel",
+        "interval",
+        "start_date",
+        "end_date",
+        "metric",
+        "cpik",
+    ]
+
+    with pytest.raises(ValueError, match="NonExistent"):
+        engine.roi_over_time_df(AnalysisFilters(channels=["NonExistent"]))
+
+    with pytest.raises(ValueError, match="NonExistent"):
+        engine.cpik_over_time_df(AnalysisFilters(channels=["NonExistent"]))

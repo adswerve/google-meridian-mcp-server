@@ -57,6 +57,10 @@ FILTER_APPLICABILITY: dict[Key, frozenset[str]] = {
     ("get_channel_summary", "cpik"): frozenset(_SUMMARY),
     ("get_channel_summary", "marginal_roi"): frozenset(_SUMMARY),
     ("get_channel_summary", "marginal_cpik"): frozenset(_SUMMARY),
+    ("get_channel_summary", "roi_over_time"): frozenset(
+        {"geos", "channels", "use_kpi"}
+    ),
+    ("get_channel_summary", "cpik_over_time"): frozenset({"geos", "channels"}),
     ("get_contribution", "contribution_metrics"): frozenset(
         (*_SUMMARY, "include_non_paid")
     ),
@@ -123,6 +127,19 @@ _CURVE_REASONS = {
         "response curves cover paid channels only; include_non_paid is not read"
     ),
 }
+_OVER_TIME_DATE = (
+    "changepoint intervals always span the model's full training timeline; "
+    "date range filters are not read"
+)
+_OVER_TIME_REASONS = {
+    "start_date": _OVER_TIME_DATE,
+    "end_date": _OVER_TIME_DATE,
+    "aggregate_times": (
+        "output is always aggregated per changepoint interval; "
+        "aggregate_times is not read"
+    ),
+    "include_non_paid": _PAID_ONLY,
+}
 
 IGNORED_REASONS: dict[Key, dict[str, str]] = {
     ("get_channel_summary", "baseline_summary_metrics"): {
@@ -140,6 +157,14 @@ IGNORED_REASONS: dict[Key, dict[str, str]] = {
     ("get_channel_summary", "cpik"): {"include_non_paid": _PAID_ONLY},
     ("get_channel_summary", "marginal_roi"): {"include_non_paid": _PAID_ONLY},
     ("get_channel_summary", "marginal_cpik"): {"include_non_paid": _PAID_ONLY},
+    ("get_channel_summary", "roi_over_time"): dict(_OVER_TIME_REASONS),
+    ("get_channel_summary", "cpik_over_time"): {
+        **_OVER_TIME_REASONS,
+        "use_kpi": (
+            "CPIK is always KPI-denominated (cost per incremental KPI unit); "
+            "use_kpi is not read"
+        ),
+    },
     ("get_contribution", "contribution_metrics"): {},
     ("get_contribution", "contribution_metrics_by_time"): {
         "aggregate_times": (
