@@ -52,7 +52,10 @@ class AnalyzerSet:
                 return ff_mod.AnalyzerFullFunnel(
                     meridian=self._mmm, mediator_models=dict(mediators)
                 )
-        except ValueError as exc:  # Google's constructor validation
+        except (
+            ValueError,
+            NotImplementedError,
+        ) as exc:  # Google's constructor validation
             raise InvalidFullFunnelModelError(str(exc)) from exc
 
     @property

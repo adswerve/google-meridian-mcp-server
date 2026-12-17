@@ -1,4 +1,4 @@
-"""FullFunnelModelFit mirrors ModelFit.__init__ from Meridian 2.2.x; fail on upgrade."""
+"""FullFunnelModelFit mirrors ModelFit.__init__ from Meridian 2.3.x; fail on upgrade."""
 
 import inspect
 from types import SimpleNamespace
@@ -15,7 +15,7 @@ from google_meridian_mcp_server.meridian.full_funnel.visualizers import (
 
 
 def test_model_fit_init_matches_the_mirrored_version():
-    assert meridian.__version__.startswith("2.2."), (
+    assert meridian.__version__.startswith("2.3."), (
         "Re-check FullFunnelModelFit.__init__ against visualizer.ModelFit.__init__, "
         "then update this guard."
     )

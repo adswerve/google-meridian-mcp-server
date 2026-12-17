@@ -637,7 +637,7 @@ wheels = [
 
 [[package]]
 name = "google-meridian"
-version = "2.2.2"
+version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "altair" },
@@ -661,9 +661,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "xarray" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/37/79/41e4b7cdbb06e3edf4a06879fee4c5ee3a51037c36c7bb47b7ab4194ef1b/google_meridian-2.2.2.tar.gz", hash = "sha256:2f1e771d60977f30fedd2974a2d20b48d53c0a66dce231b79cefb2299b8a785a", size = 623440, upload-time = "2026-11-25T23:18:34.086Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/93/dd/c12adef4cc79f9318bf1f8009f60789cdff2e1ec3a8d2c9b881ac37b2ff0/google_meridian-2.3.0.tar.gz", hash = "sha256:c9d93d7cb894b0c2e26e4052119835789cb08ba842b46c67dcaebf4d2714663c", size = 659030, upload-time = "2026-12-16T01:05:40.196Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7d/96/ba3ce8b0d23631049fba3e3e64a1edcf07706fb30145a7980151e767eb3b/google_meridian-2.2.2-py3-none-any.whl", hash = "sha256:ceb9b3846a601e946b20a51e68d98086e70f6ff2f283b3a5957b58fefd0c18bd", size = 733542, upload-time = "2026-11-25T23:18:32.668Z" },
+    { url = "https://files.pythonhosted.org/packages/5e/2c/627ac0354ebfceacbd528cfe05b5dea9403b876c06739d294df4f24d0a15/google_meridian-2.3.0-py3-none-any.whl", hash = "sha256:1b3f35b5a7337f210d37130938d7bdf2a5c817ec28953dd15e0e7e67e88d345c", size = 771534, upload-time = "2026-12-16T01:05:38.431Z" },
 ]
 
 [package.optional-dependencies]
@@ -677,7 +677,7 @@ schema = [
 
 [[package]]
 name = "google-meridian-mcp-server"
-version = "0.5.0"
+version = "0.5.1"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
@@ -702,7 +702,7 @@ requires-dist = [
     { name = "fastmcp", specifier = ">=4,<5" },
     { name = "google-cloud-run", specifier = ">=0.16.1,<1" },
     { name = "google-cloud-storage", specifier = ">=3.12,<4" },
-    { name = "google-meridian", extras = ["schema", "geox"], specifier = ">=2.2.2,<2.3" },
+    { name = "google-meridian", extras = ["schema", "geox"], specifier = ">=2.3.0,<2.4" },
     { name = "orjson", specifier = ">=3.10,<4" },
     { name = "pydantic", specifier = ">=2.13.4,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.1.1" },

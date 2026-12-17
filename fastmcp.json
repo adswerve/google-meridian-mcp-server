@@ -13,7 +13,7 @@
       "."
     ],
     "dependencies": [
-      "google-meridian[schema,geox]>=2.2.2,<2.3"
+      "google-meridian[schema,geox]>=2.3.0,<2.4"
     ]
   },
   "deployment": {

@@ -13,7 +13,7 @@
 # limitations under the License.
 """Google's userland full-funnel analyzer, vendored VERBATIM.
 
-Source: https://github.com/google/meridian/blob/675da46db5a0fc526e339ca90eddbd9ba18aa74d/demo/Meridian_Full_Funnel.ipynb
+Source: https://github.com/google/meridian/blob/c4f66cd0cd/demo/Meridian_Full_Funnel.ipynb
 (the "Custom AnalyzerFullFunnel Definition" cell). Only this docstring and the import block
 are ours; everything below the BEGIN VERBATIM marker is unmodified. Do not edit it --
 re-vendor with scripts/vendor_full_funnel_analyzer.py. Excluded from ruff (pyproject.toml).
@@ -131,12 +131,48 @@ def _map_new_data_to_mediator(
   return tensors.DataTensors(**mapped_kwargs)
 
 
+def _raise_if_changepoints(
+    meridian: model.Meridian,
+    mediator_models: Mapping[str, model.Meridian],
+) -> None:
+  """Raises an error if the Stage 2 or a Stage 1 model has changepoints."""
+  models = {"Stage 2 model": meridian}
+  for mediator, mediator_model in mediator_models.items():
+    models[f"Stage 1 model '{mediator}'"] = mediator_model
+  models_with_changepoints = []
+  for name, mmm in models.items():
+    # Use `getattr` because `ModelSpec` has no `changepoints` attribute in
+    # earlier Meridian versions. The `Mapping` check is needed because tests
+    # often pass mock models, whose attributes are always truthy.
+    changepoints = getattr(mmm.model_context.model_spec, "changepoints", None)
+    if isinstance(changepoints, Mapping) and changepoints:
+      channels = ", ".join(changepoints)
+      models_with_changepoints.append(f"{name} ({channels})")
+  if models_with_changepoints:
+    raise NotImplementedError(
+        "`AnalyzerFullFunnel` does not support models with time-varying media"
+        " effects (`changepoints`). These models have `changepoints`:"
+        f" {'; '.join(models_with_changepoints)}. To use `AnalyzerFullFunnel`,"
+        " fit these models without `changepoints`. If you still want to model"
+        " time-varying effects, divide each affected channel's data into"
+        " distinct periods and model them as separate channels. For example,"
+        " if a channel performed differently in 2024 than in 2025, replace it"
+        " in your dataset with two channels: one with only the 2024 data and"
+        " another with only the 2025 data."
+    )
+
+
 class AnalyzerFullFunnel(analyzer.Analyzer):
   """Analyzer for full-funnel Meridian models.
 
   This class extends the `Analyzer` class for full-funnel inference, allowing
-  the computation of total incremental outcome, which includes both direct
-  effects and indirect effects through the mediator variables.
+  the computation of total incremental outcome, which includes both
+  indirect effects through the mediator variables and remaining
+  effects from the primary Stage 2 model.
+
+  Models with time-varying media effects (`ModelSpec.changepoints`) are not
+  supported: the constructor raises `NotImplementedError` if the Stage 2 model
+  or a Stage 1 model has them.
   """
 
   def __init__(
@@ -146,6 +182,7 @@ class AnalyzerFullFunnel(analyzer.Analyzer):
       inference_data: Optional[az.InferenceData] = None,
       inference_data_mediators: Optional[Mapping[str, az.InferenceData]] = None,
   ):
+    _raise_if_changepoints(meridian, mediator_models)
     super().__init__(meridian=meridian, inference_data=inference_data)
     self._mediator_models = mediator_models
     self._mediators = list(mediator_models.keys())
@@ -254,7 +291,7 @@ class AnalyzerFullFunnel(analyzer.Analyzer):
 
     return mediator_names, scale_factors, decay_functions_list
 
-  def _get_direct_incremental_kpi(
+  def _get_remaining_incremental_kpi(
       self,
       data_tensors: tensors.DataTensors,
       dist_tensors: tensors.DistributionTensors,
@@ -262,7 +299,8 @@ class AnalyzerFullFunnel(analyzer.Analyzer):
           Sequence[float]
       ] = None,
   ) -> backend.Tensor:
-    """Computes direct incremental KPI from the primary model (Stage 2)."""
+    """Computes remaining incremental KPI. The incremental KPI from the 2nd
+    stage model (`meridian`)."""
     return self.get_incremental_kpi(
         data_tensors=data_tensors,
         dist_tensors=dist_tensors,
@@ -377,6 +415,7 @@ class AnalyzerFullFunnel(analyzer.Analyzer):
   @backend.function(
       jit_compile=True,
       static_argnames=[
+          "effect_type",
           "inverse_transform_outcome",
           "use_kpi",
           "selected_geos",
@@ -405,6 +444,7 @@ class AnalyzerFullFunnel(analyzer.Analyzer):
       non_media_treatments_baseline_normalized_mediators: Optional[
           Sequence[Optional[Sequence[float]]]
       ] = None,
+      effect_type: str = "total",
       inverse_transform_outcome: bool = True,
       use_kpi: bool = False,
       selected_geos: Optional[Sequence[str]] = None,
@@ -417,40 +457,51 @@ class AnalyzerFullFunnel(analyzer.Analyzer):
       mediator_names: Sequence[str] = (),
       analyzer_mediators_list: Sequence[analyzer.Analyzer] = (),
   ) -> backend.Tensor:
-    """Computes total incremental outcome (revenue or KPI) on a batch of data."""
-    # 1. Direct effect from the primary model (Stage 2)
-    direct_kpi = self._get_direct_incremental_kpi(
+    """Computes incremental outcome (revenue or KPI) on a batch of data."""
+    # 1. Remaining effect from the primary model (Stage 2)
+    remaining_kpi = self._get_remaining_incremental_kpi(
         data_tensors=data_tensors,
         dist_tensors=dist_tensors,
         non_media_treatments_baseline_normalized=non_media_treatments_baseline_normalized,
     )
 
-    # 2. Indirect effects
-    total_indirect_kpi = backend.zeros_like(direct_kpi)
-
-    for i in range(len(mediator_names)):
-      non_media_baseline_med = (
-          non_media_treatments_baseline_normalized_mediators[i]
-          if non_media_treatments_baseline_normalized_mediators is not None
-          else None
+    # 2. Indirect effects through mediators
+    total_indirect_kpi = backend.zeros_like(remaining_kpi)
+    if effect_type in ("total", "indirect"):
+      for i in range(len(mediator_names)):
+        non_media_baseline_med = (
+            non_media_treatments_baseline_normalized_mediators[i]
+            if non_media_treatments_baseline_normalized_mediators is not None
+            else None
+        )
+        indirect_kpi = self._get_indirect_incremental_kpi(
+            analyzer_mediator=analyzer_mediators_list[i],
+            data_tensors_mediator=data_tensors_mediators[i],
+            dist_tensors_mediator=dist_tensors_mediators[i],
+            dist_tensors=dist_tensors,
+            scale_factors=scale_factors[i],
+            decay_functions=decay_functions_list[i],
+            has_mapping=has_mappings[i],
+            channel_indices_1s=channel_indices_1s_list[i],
+            mediator_name=mediator_names[i],
+            include_non_paid_channels=include_non_paid_channels,
+            non_media_treatments_baseline_normalized_mediator=(
+                non_media_baseline_med
+            ),
+        )
+        total_indirect_kpi += indirect_kpi
+    # 3. Branch based on effect_type
+    if effect_type == "indirect":
+      total_transformed_outcome = total_indirect_kpi
+    elif effect_type == "remaining":
+      total_transformed_outcome = remaining_kpi
+    elif effect_type == "total":
+      total_transformed_outcome = total_indirect_kpi + remaining_kpi
+    else:
+      raise ValueError(
+          f"Invalid effect_type '{effect_type}'. Expected 'total',"
+          " 'indirect', or 'remaining'."
       )
-      indirect_kpi = self._get_indirect_incremental_kpi(
-          analyzer_mediator=analyzer_mediators_list[i],
-          data_tensors_mediator=data_tensors_mediators[i],
-          dist_tensors_mediator=dist_tensors_mediators[i],
-          dist_tensors=dist_tensors,
-          scale_factors=scale_factors[i],
-          decay_functions=decay_functions_list[i],
-          has_mapping=has_mappings[i],
-          channel_indices_1s=channel_indices_1s_list[i],
-          mediator_name=mediator_names[i],
-          include_non_paid_channels=include_non_paid_channels,
-          non_media_treatments_baseline_normalized_mediator=non_media_baseline_med,
-      )
-      total_indirect_kpi += indirect_kpi
-
-    # 3. Total effect = Direct + Indirect (Stage 2 KPI scale)
-    total_transformed_outcome = direct_kpi + total_indirect_kpi
 
     # 4. Final Inverse Transformation and Aggregation
     if inverse_transform_outcome:
@@ -496,12 +547,18 @@ class AnalyzerFullFunnel(analyzer.Analyzer):
       by_reach: bool = True,
       include_non_paid_channels: bool = True,
       batch_size: int = constants.DEFAULT_BATCH_SIZE,
+      effect_type: str = "total",
       *,
       non_media_baseline_values_mediator: Optional[
           Sequence[float] | Mapping[str, Sequence[float]]
       ] = None,
   ) -> backend.Tensor:
     """Calculates either the posterior or prior total incremental outcome."""
+    if effect_type not in ("total", "indirect", "remaining"):
+      raise ValueError(
+          f"Invalid effect_type '{effect_type}'. Expected 'total',"
+          " 'indirect', or 'remaining'."
+      )
 
     m_context = self.model_context
     use_kpi = self._use_kpi(use_kpi)
@@ -679,6 +736,7 @@ class AnalyzerFullFunnel(analyzer.Analyzer):
         "analyzer_mediators_list": tuple(analyzer_mediators_list),
     }
     incremental_outcome_kwargs = {
+        "effect_type": effect_type,
         "inverse_transform_outcome": inverse_transform_outcome,
         "use_kpi": use_kpi,
         "include_non_paid_channels": include_non_paid_channels,
