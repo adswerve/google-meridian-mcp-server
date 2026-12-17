@@ -102,6 +102,12 @@ named assumptions.
   that default as an assumption in the proposal, with the other assumptions,
   before the run is put to the user for approval. Set a wider band only when the
   user asks for one; do not offer one unprompted.
+- **Performance regime (changepoint models only):** when `get_model_overview`
+  reports `has_changepoints: true`, optimization defaults to each channel's most
+  recent performance regime (`latest`). Name that default out loud as an
+  assumption in the proposal unless the user asks for a retrospective view using
+  the effects that applied over history (`history`, historical runs only) or a
+  specific earlier period (`interval` / `intervals`).
 
 **Future optimization, additionally:**
 - The future period: when it starts and how long it runs.
@@ -136,6 +142,9 @@ named assumptions.
 | "Just use whatever we've been spending most recently as the baseline" | `future.reference: {mode: "trailing"}` (the default) |
 | "Our recent data is noisy — use a normal, stable baseline" | `future.reference: {mode: "full_history_average"}` |
 | "We're planning to put 40% into TV and 35% into Search" | `future.planned_allocation: {"TV": 0.4, "Search": 0.35}` |
+| "Use each channel's most recent performance / after the shift" (changepoint models) | `changepoint_effect: {mode: "latest"}` (or omit — the default on both historical and future runs) |
+| "How should we have spent back then, using how channels actually performed at the time?" (changepoint models, historical only) | `run_optimization`, `changepoint_effect: {mode: "history"}` (rejected on `run_future_optimization`) |
+| "Optimize assuming channels perform like they did in [earlier period / before the shift]" (changepoint models) | `changepoint_effect: {mode: "interval", date: "YYYY-MM-DD"}` (one training date for all channels) or `{mode: "intervals", dates: {"TV": "YYYY-MM-DD", ...}}` (per-channel training dates) |
 
 `target_value` is a return per dollar under the revenue objective and a cost per extra
 conversion under the KPI objective (or when the model has no revenue per KPI and
@@ -173,6 +182,10 @@ term entirely.
 | "the mediator model" | "the brand signal (e.g. branded search) and how your media moves it" |
 | "`M1 (brand equity, rest)`" | "brand demand that exists anyway — not created by current campaigns (if the figure is negative, say it is a bookkeeping adjustment that keeps the totals reconciling, not negative demand)" |
 | "`mediator_treatment: predicted_from_planned_spend`" | "the plan assumes your brand signal responds to the new spend the way it has historically" |
+| "`roi_over_time` / `cpik_over_time`" | "how each channel's return (or cost per incremental conversion) shifted before and after its modeled change dates" |
+| "`changepoint_effect: latest`" | "assuming each channel keeps performing at its most recent level (after its last modeled shift)" |
+| "`changepoint_effect: history`" | "using how each channel actually performed during each part of the historical window" |
+| "`changepoint_effect: interval` / `intervals`" | "assuming [channel / all channels] perform the way they did during [earlier period]" |
 
 When the honest answer needs a genuinely technical metric the user already knows
 (ROAS, marginal ROI, CPIK), those are fine — they are the marketer's own

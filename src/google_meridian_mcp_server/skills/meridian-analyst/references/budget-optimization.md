@@ -35,6 +35,7 @@ they state a real limit.
 | "Don't move any channel more than ±X% / freeze channel Z" | `constraint`: `global` (one pct band on every channel) vs. `per_channel` (explicit lower/upper bounds; freeze = set both to 0) |
 | "Optimize just for Q4 / a specific window" | `start_date` / `end_date` |
 | "Reallocate within specific regions only" | `selected_geos` (geo models only; ignored by national) |
+| "Optimize under the current, historical, or an earlier performance regime" (changepoint models) | `changepoint_effect`: `latest` (default on both tools), `history` (historical `run_optimization` only), `interval` (one date), or `intervals` (per-channel dates) |
 | "Plan NEXT quarter's budget (forward-looking)" | `run_future_optimization` — see the "Forward-looking planning" section; **always** attach its caveats |
 
 The valid **scenario** types are exactly `fixed_budget`, `target_roas`,
@@ -117,9 +118,10 @@ credible intervals from the analysis tools). The key fields:
   points; use them to show headroom vs. saturation behind the allocation.
 - **`assumptions`** (future runs only) — the plan's own assumptions echoed back:
   `budget`, `budget_source` (`explicit` / `derived_from_reference` /
-  `determined_by_target`), `reference_mode`, `excluded_channels`, and, on a
-  full-funnel model, `full_funnel` (which brand signals were predicted from the
-  planned spend). This is the
+  `determined_by_target`), `reference_mode`, `excluded_channels`,
+  `changepoint_effect` (`null` when the default most-recent regime was used), and,
+  on a full-funnel model, `full_funnel` (which brand signals were predicted from
+  the planned spend). This is the
   authoritative record of what the plan assumed, including the auto-derived budget
   when none was given. Read the *actual* assumed values from this field rather than
   reconstructing them by hand — but state them to the user in plain terms, not as
@@ -192,6 +194,22 @@ revenue-vs-KPI objective, but only override it with a clear reason.
 Tighter constraints yield smaller, safer moves; loose constraints yield larger,
 higher-variance moves that lean harder on the model being right out toward the
 edges of historical spend.
+
+**Performance regime on changepoint models (`changepoint_effect`).** When
+`get_model_overview` reports `has_changepoints: true`, both `run_optimization`
+and `run_future_optimization` default to `latest` — optimizing under each
+changepoint channel's **most recent** interval effect. Because of that default,
+historical optimization under `latest` can show different per-channel ROI than
+`get_channel_summary`'s historical `roi`, which reflects the time-varying effects
+that actually prevailed across each historical interval (`history`). Pass
+`changepoint_effect: {mode: "history"}` on `run_optimization` when the user wants
+a strictly retrospective "how should we have spent back then under the effects
+that applied at the time" view (`history` is rejected on
+`run_future_optimization`, since future dates lie outside the training window).
+Use `{mode: "interval", date: "YYYY-MM-DD"}` or `{mode: "intervals", dates: {...}}`
+to optimize under a specific earlier training period's regime. On future runs,
+`assumptions.changepoint_effect` echoes the submitted setting (`null` when
+omitted, meaning the default latest regime applied).
 
 ## Forward-looking planning (plan NEXT period's budget)
 
@@ -327,6 +345,10 @@ Channel and geo names still come from
 - **Full-funnel models:** the brand-building path rests on a separate model of
   how paid media moves each brand signal, and assumes that relationship holds
   in the plan period.
+- **Changepoint models:** state in plain terms which performance regime the plan
+  assumed (read from `assumptions.changepoint_effect`; by default, each channel's
+  most recent regime after its last shift date) — and note that the plan assumes
+  that level of effectiveness holds through the future period.
 - **Validate large moves with a geo or holdout experiment** before committing real
   budget; the model informs the hypothesis, the experiment confirms it.
 
