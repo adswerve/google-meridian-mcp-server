@@ -14,6 +14,7 @@ from google_meridian_mcp_server.domain.errors import ObjectiveNotAvailableError
 from google_meridian_mcp_server.domain.filters import AnalysisFilters
 from google_meridian_mcp_server.meridian.interrogator import MeridianInterrogator
 from google_meridian_mcp_server.meridian.loaded_model import LoadedModel
+from google_meridian_mcp_server.meridian.metadata import ModelMetadataInspector
 
 
 def _interrogator(*, revenue, rf_channels):
@@ -309,3 +310,148 @@ def test_interrogator_delegates_dates_and_size_features_through_loaded_model():
         "n_channels": 2,
         "n_posterior_samples": 20,
     }
+
+
+def _build_changepoint_model(
+    *,
+    time_values=None,
+    paid_channels=("TV", "Search"),
+    model_spec=...,
+    model_context=None,
+):
+    if time_values is None:
+        time_values = [
+            "2024-01-01",
+            "2024-01-08",
+            "2024-01-15",
+            "2024-01-22",
+            "2024-01-29",
+            "2024-02-05",
+        ]
+    geos = ["us"]
+    input_data = SimpleNamespace(
+        time=xr.DataArray(time_values, coords={"time": time_values}, dims=("time",)),
+        geo=xr.DataArray(geos, coords={"geo": geos}, dims=("geo",)),
+        population=xr.DataArray([100], coords={"geo": geos}, dims=("geo",)),
+        kpi=xr.DataArray(
+            [[10.0] * len(time_values)],
+            coords={"geo": geos, "time": time_values},
+            dims=("geo", "time"),
+        ),
+        revenue_per_kpi=xr.DataArray(
+            [[2.0] * len(time_values)],
+            coords={"geo": geos, "time": time_values},
+            dims=("geo", "time"),
+        ),
+        media_channel=xr.DataArray(
+            list(paid_channels),
+            coords={"media_channel": list(paid_channels)},
+            dims=("media_channel",),
+        ),
+        rf_channel=None,
+        non_media_channel=None,
+        organic_media_channel=None,
+        organic_rf_channel=None,
+        control_variable=None,
+        get_all_paid_channels=lambda: list(paid_channels),
+    )
+    attrs = {"is_national": False, "input_data": input_data}
+    if model_spec is not ...:
+        attrs["model_spec"] = model_spec
+    if model_context is not None:
+        attrs["model_context"] = model_context
+    return SimpleNamespace(**attrs)
+
+
+def test_metadata_changepoints_absent_or_empty_lists_returns_empty():
+    models = [
+        _build_changepoint_model(),
+        _build_changepoint_model(model_spec=SimpleNamespace(changepoints=None)),
+        _build_changepoint_model(model_spec=SimpleNamespace(changepoints={})),
+        _build_changepoint_model(model_spec=SimpleNamespace(changepoints={"TV": []})),
+        _build_changepoint_model(
+            model_context=SimpleNamespace(model_spec=SimpleNamespace(changepoints=None))
+        ),
+    ]
+    for mmm in models:
+        inspector = ModelMetadataInspector(mmm)
+        interrogator = MeridianInterrogator(mmm)
+        assert inspector.has_changepoints() is False
+        assert inspector.get_changepoints() == {}
+        assert inspector.get_changepoint_intervals() == {}
+        assert interrogator.has_changepoints() is False
+        assert interrogator.get_changepoints() == {}
+        assert interrogator.get_changepoint_intervals() == {}
+        overview = inspector.get_model_overview()
+        assert overview["has_changepoints"] is False
+        assert "changepoints" not in overview
+
+
+def test_metadata_changepoints_normalizes_deduplicates_and_partitions_intervals():
+    mmm = _build_changepoint_model(
+        model_spec=SimpleNamespace(
+            changepoints={
+                "Search": [
+                    np.datetime64("2024-01-29"),
+                    date(2024, 1, 15),
+                    "2024-01-15",
+                ],
+                "TV": ["2024-01-22"],
+                "Empty": [],
+            }
+        )
+    )
+    inspector = ModelMetadataInspector(mmm)
+    interrogator = MeridianInterrogator(mmm)
+
+    assert inspector.has_changepoints() is True
+    assert list(inspector.get_changepoints().keys()) == ["TV", "Search"]
+    assert inspector.get_changepoints()["TV"] == ["2024-01-22"]
+    assert inspector.get_changepoints()["Search"] == ["2024-01-15", "2024-01-29"]
+    assert inspector.get_changepoint_intervals()["TV"] == [
+        (0, "2024-01-01", "2024-01-15", [0, 1, 2]),
+        (1, "2024-01-22", "2024-02-05", [3, 4, 5]),
+    ]
+    assert inspector.get_changepoint_intervals()["Search"] == [
+        (0, "2024-01-01", "2024-01-08", [0, 1]),
+        (1, "2024-01-15", "2024-01-22", [2, 3]),
+        (2, "2024-01-29", "2024-02-05", [4, 5]),
+    ]
+
+    # Forwarding on MeridianInterrogator
+    assert interrogator.has_changepoints() is True
+    assert interrogator.get_changepoints() == inspector.get_changepoints()
+    assert (
+        interrogator.get_changepoint_intervals()
+        == inspector.get_changepoint_intervals()
+    )
+
+    overview = inspector.get_model_overview()
+    assert overview["has_changepoints"] is True
+    assert overview["changepoints"]["TV"] == {
+        "dates": ["2024-01-22"],
+        "intervals": [
+            {"interval": 0, "start_date": "2024-01-01", "end_date": "2024-01-15"},
+            {"interval": 1, "start_date": "2024-01-22", "end_date": "2024-02-05"},
+        ],
+    }
+    assert list(overview["changepoints"].keys()) == ["TV", "Search"]
+
+    # Fallback to model_context.model_spec, unexpected channel sorting, and skipping empty partitions
+    mmm_ctx = _build_changepoint_model(
+        model_context=SimpleNamespace(
+            model_spec=SimpleNamespace(
+                changepoints={
+                    "Zeta": ["2024-01-01", "2024-03-01"],
+                    "Alpha": ["2024-01-15"],
+                    "TV": ["2024-01-22"],
+                }
+            )
+        )
+    )
+    ctx_inspector = ModelMetadataInspector(mmm_ctx)
+    assert list(ctx_inspector.get_changepoints().keys()) == ["TV", "Alpha", "Zeta"]
+    # For Zeta: d_t < 2024-01-01 is empty, [2024-01-01, 2024-03-01) has all 6 dates, >= 2024-03-01 is empty
+    assert ctx_inspector.get_changepoint_intervals()["Zeta"] == [
+        (1, "2024-01-01", "2024-02-05", [0, 1, 2, 3, 4, 5]),
+    ]
