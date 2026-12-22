@@ -1,0 +1,4 @@
+# Every change requires review from the repository owner, including any future
+# pipeline configuration (.github/), build files (pyproject.toml, Dockerfile),
+# and AI agent instructions (CLAUDE.md, .claude/).
+* @zvizdo
